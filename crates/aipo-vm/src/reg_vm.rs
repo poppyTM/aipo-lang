@@ -52,6 +52,11 @@ pub struct RegVm {
     pub active_iterations: Vec<usize>,
     /// Active exception/failure handler stack: `(handler_pc, err_reg)`.
     pub handler_stack: Vec<(usize, u8)>,
+    /// Index in `handler_stack` where the current frame's handlers begin.
+    ///
+    /// A handler belongs to the frame that installed it, so a failure raised in a
+    /// callee must not be routed to the caller's `attempt`.
+    handler_floor: usize,
     /// Stack of preserved caller registers for windowed frame activations.
     /// Eliminates the blind 4 KiB (256 Value) clone on nested calls by saving
     /// only the register window needed by the callee.
@@ -107,6 +112,7 @@ impl RegVm {
             contracts: Vec::new(),
             active_iterations: Vec::new(),
             handler_stack: Vec::new(),
+            handler_floor: 0,
             register_stack: Vec::new(),
             max_call_depth: REG_MAX_CALL_DEPTH,
             arena: ArenaAllocator::with_default_capacity(),
@@ -355,7 +361,18 @@ impl RegVm {
         self.contracts = func.contracts.clone();
         self.pc = 0;
         let iteration_depth = self.active_iterations.len();
+        // Handlers belong to the frame that installed them: a `PropagateFailure`
+        // or `Fail` inside the callee must not consume the caller's `attempt`.
+        // Canon unwinds through the callee's own boundary first, and a returned
+        // `Failure` is what the caller's handler sees. Letting the two stacks
+        // share one vector made `let v = f()` inside `attempt` jump straight into
+        // the handler, skipping the statement that should have run.
+        let handler_depth = self.handler_stack.len();
+        let saved_floor = self.handler_floor;
+        self.handler_floor = handler_depth;
         let outcome = self.run_loop(&func.instructions);
+        self.handler_floor = saved_floor;
+        self.handler_stack.truncate(handler_depth);
         self.active_iterations.truncate(iteration_depth);
         let saved_slice = &self.register_stack[window_start..];
         self.registers[..callee_regs].clone_from_slice(saved_slice);
@@ -384,6 +401,179 @@ impl RegVm {
             return Ok(RegCall::Suspended);
         }
         outcome.map(RegCall::Value)
+    }
+
+    /// Stores a call's outcome in the destination register.
+    ///
+    /// A returned `Failure` is not a value the caller can use: canon makes
+    /// `return fail(...)` inside a function propagate exactly like `fail` in the
+    /// same frame. Storing it as an ordinary result meant the nearest `attempt`
+    /// handler never ran and the failure surfaced as uncaught at the top.
+    ///
+    /// Returns the handler PC to jump to when the failure was routed to a
+    /// handler, `None` when execution should stop (the call suspended), and
+    /// `Some(self.pc)`-style otherwise via the caller's assignment.
+    fn store_call_result(&mut self, call: RegCall, dest: u8) -> Option<usize> {
+        let result = match call {
+            RegCall::Value(result) => result,
+            RegCall::Suspended => return None,
+        };
+        if let Value::Failure(f) = &result {
+            let msg = f.message.clone();
+            let payload = f.payload.clone();
+            let failure = Value::failure_with_payload(msg, payload);
+            if self.handler_stack.len() > self.handler_floor
+                && let Some((handler_pc, err_reg)) = self.handler_stack.pop()
+            {
+                self.registers[err_reg as usize] = failure;
+                return Some(handler_pc);
+            }
+            self.registers[dest as usize] = failure;
+            return Some(self.pc);
+        }
+        self.registers[dest as usize] = result;
+        Some(self.pc)
+    }
+
+    /// Applies a higher-order collection method inside the register engine.
+    ///
+    /// The callable runs through this same engine, so a closure's `fail`, faults
+    /// and captures behave exactly as at any other call site. The stack VM has
+    /// the same operation in `vm::method`; mirroring it here lets the register
+    /// profile run the feature natively instead of falling back for it.
+    fn higher_order(
+        &mut self,
+        method: &str,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<Value, VmFault> {
+        let items = match receiver {
+            Value::List(list) => list.borrow().iter().cloned().collect::<Vec<_>>(),
+            other => {
+                return Err(VmFault::TypeMismatch {
+                    expected: "List receiver for a higher-order method".to_string(),
+                    actual: other.type_name().to_string(),
+                });
+            }
+        };
+        let callable = args.first().cloned().unwrap_or(Value::None);
+        match method {
+            "filter" => {
+                let mut kept = Vec::new();
+                for item in &items {
+                    match self.call_with_closure(&callable, std::slice::from_ref(item))? {
+                        Value::Bool(true) => kept.push(item.clone()),
+                        Value::Bool(false) => {}
+                        other => {
+                            return Err(VmFault::TypeMismatch {
+                                expected: "Bool predicate result".to_string(),
+                                actual: other.type_name().to_string(),
+                            });
+                        }
+                    }
+                }
+                Ok(Value::list(kept))
+            }
+            "transform" | "map" => {
+                let mut mapped = Vec::with_capacity(items.len());
+                for item in &items {
+                    mapped.push(self.call_with_closure(&callable, std::slice::from_ref(item))?);
+                }
+                Ok(Value::list(mapped))
+            }
+            "any" => {
+                for item in &items {
+                    if matches!(
+                        self.call_with_closure(&callable, std::slice::from_ref(item))?,
+                        Value::Bool(true)
+                    ) {
+                        return Ok(Value::Bool(true));
+                    }
+                }
+                Ok(Value::Bool(false))
+            }
+            "all" => {
+                for item in &items {
+                    if !matches!(
+                        self.call_with_closure(&callable, std::slice::from_ref(item))?,
+                        Value::Bool(true)
+                    ) {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+                Ok(Value::Bool(true))
+            }
+            "sort_by" => {
+                let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
+                for item in &items {
+                    let key = self.call_with_closure(&callable, std::slice::from_ref(item))?;
+                    keyed.push((key, item.clone()));
+                }
+                let mut failed = false;
+                keyed.sort_by(
+                    |(a, _), (b, _)| match crate::vm::helpers::compare_keys(a, b) {
+                        Some(ordering) => ordering,
+                        None => {
+                            failed = true;
+                            std::cmp::Ordering::Equal
+                        }
+                    },
+                );
+                if failed {
+                    return Err(VmFault::TypeMismatch {
+                        expected: "comparable sort keys".to_string(),
+                        actual: "mixed non-comparable keys".to_string(),
+                    });
+                }
+                Ok(Value::list(
+                    keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>(),
+                ))
+            }
+            other => Err(VmFault::NotCallable {
+                type_name: format!("<method {other}>"),
+            }),
+        }
+    }
+
+    /// Calls a closure, function or native with the given arguments.
+    fn call_with_closure(&mut self, callable: &Value, args: &[Value]) -> Result<Value, VmFault> {
+        match callable {
+            Value::Closure(closure) => {
+                let func_idx = closure.entry_ip;
+                let func = self.functions.get(func_idx).cloned().ok_or_else(|| {
+                    VmFault::CorruptedBytecode {
+                        offset: self.pc.saturating_sub(1),
+                        reason: format!("unknown function index {func_idx}"),
+                    }
+                })?;
+                let upvalues = closure.upvalues.clone();
+                match self.invoke_with_upvalues(&func, args, upvalues, 0, false)? {
+                    RegCall::Value(value) => Ok(value),
+                    RegCall::Suspended => Ok(Value::None),
+                }
+            }
+            Value::Function { entry_ip, .. } => {
+                let func = self
+                    .functions
+                    .get(*entry_ip as usize)
+                    .cloned()
+                    .ok_or_else(|| VmFault::CorruptedBytecode {
+                        offset: self.pc.saturating_sub(1),
+                        reason: format!("unknown function index {entry_ip}"),
+                    })?;
+                match self.invoke_with_upvalues(&func, args, Vec::new(), 0, false)? {
+                    RegCall::Value(value) => Ok(value),
+                    RegCall::Suspended => Ok(Value::None),
+                }
+            }
+            Value::Native(native) => {
+                self.check_arity(args.len(), native.arity)?;
+                (native.func)(args)
+            }
+            other => Err(VmFault::NotCallable {
+                type_name: other.type_name().to_string(),
+            }),
+        }
     }
 
     /// Executes a compiled register function as the main task body, driving the
@@ -947,7 +1137,13 @@ impl RegVm {
                         Value::Native(native) => {
                             self.check_arity(arg_count, native.arity)?;
                             let result = (native.func)(&args)?;
-                            self.registers[a] = result;
+                            // A native may answer a `Failure` (`fail(...)`, `Int(text)`
+                            // on unparsable input). It propagates like any other
+                            // failure, so the same routing applies.
+                            match self.store_call_result(RegCall::Value(result), a as u8) {
+                                Some(pc) => self.pc = pc,
+                                None => return Ok(Value::None),
+                            }
                         }
                         Value::BoundMethod(bm) if matches!(&bm.receiver, Value::Group(_)) => {
                             // `Group` methods need the scheduler, mirroring the
@@ -961,7 +1157,18 @@ impl RegVm {
                             MethodKind::Native(func) => {
                                 self.ensure_mutation_allowed(&bm.receiver, &bm.name)?;
                                 let result = func(&bm.receiver, &args)?;
-                                self.registers[a] = result;
+                                match self.store_call_result(RegCall::Value(result), a as u8) {
+                                    Some(pc) => self.pc = pc,
+                                    None => return Ok(Value::None),
+                                }
+                            }
+                            MethodKind::HigherOrder => {
+                                let receiver = bm.receiver.clone();
+                                let result = self.higher_order(&bm.name, &receiver, &args)?;
+                                match self.store_call_result(RegCall::Value(result), a as u8) {
+                                    Some(pc) => self.pc = pc,
+                                    None => return Ok(Value::None),
+                                }
                             }
                             _ => {
                                 return Err(VmFault::NotCallable {
@@ -1002,15 +1209,16 @@ impl RegVm {
                                 let id = self.spawn_reg_task(callee, method_args, None)?;
                                 self.registers[a] = Value::Task(id);
                             } else {
-                                match self.invoke_with_upvalues(
+                                let call = self.invoke_with_upvalues(
                                     &func,
                                     &method_args,
                                     Vec::new(),
                                     a as u8,
                                     false,
-                                )? {
-                                    RegCall::Value(result) => self.registers[a] = result,
-                                    RegCall::Suspended => return Ok(Value::None),
+                                )?;
+                                match self.store_call_result(call, a as u8) {
+                                    Some(pc) => self.pc = pc,
+                                    None => return Ok(Value::None),
                                 }
                             }
                         }
@@ -1043,15 +1251,16 @@ impl RegVm {
                                 let id = self.spawn_reg_task(callee, args, None)?;
                                 self.registers[a] = Value::Task(id);
                             } else {
-                                match self.invoke_with_upvalues(
+                                let call = self.invoke_with_upvalues(
                                     &func,
                                     &args,
                                     Vec::new(),
                                     a as u8,
                                     false,
-                                )? {
-                                    RegCall::Value(result) => self.registers[a] = result,
-                                    RegCall::Suspended => return Ok(Value::None),
+                                )?;
+                                match self.store_call_result(call, a as u8) {
+                                    Some(pc) => self.pc = pc,
+                                    None => return Ok(Value::None),
                                 }
                             }
                         }
@@ -1075,11 +1284,11 @@ impl RegVm {
                                 self.registers[a] = Value::Task(id);
                             } else {
                                 let upvalues = closure.upvalues.clone();
-                                match self
-                                    .invoke_with_upvalues(&func, &args, upvalues, a as u8, false)?
-                                {
-                                    RegCall::Value(result) => self.registers[a] = result,
-                                    RegCall::Suspended => return Ok(Value::None),
+                                let call = self
+                                    .invoke_with_upvalues(&func, &args, upvalues, a as u8, false)?;
+                                match self.store_call_result(call, a as u8) {
+                                    Some(pc) => self.pc = pc,
+                                    None => return Ok(Value::None),
                                 }
                             }
                         }
@@ -1087,7 +1296,12 @@ impl RegVm {
                         // stack VM's `begin_call` path byte for byte, so both engines
                         // agree on conversions and on the errors of non-convertible types.
                         Value::Type(tag) => {
-                            self.registers[a] = convert_via_type(tag, &args)?;
+                            let result = convert_via_type(tag, &args)?;
+                            // `Int("x")` and `Byte(300)` are recoverable failures.
+                            match self.store_call_result(RegCall::Value(result), a as u8) {
+                                Some(pc) => self.pc = pc,
+                                None => return Ok(Value::None),
+                            }
                         }
                         Value::UserType(name) => {
                             return Err(VmFault::TypeMismatch {
@@ -1127,7 +1341,19 @@ impl RegVm {
                             MethodKind::Native(func) => {
                                 self.ensure_mutation_allowed(&bm.receiver, &bm.name)?;
                                 let result = func(&bm.receiver, &[stream_arg])?;
-                                self.registers[a] = result;
+                                match self.store_call_result(RegCall::Value(result), a as u8) {
+                                    Some(pc) => self.pc = pc,
+                                    None => return Ok(Value::None),
+                                }
+                            }
+                            MethodKind::HigherOrder => {
+                                let receiver = bm.receiver.clone();
+                                let result =
+                                    self.higher_order(&bm.name, &receiver, &[stream_arg])?;
+                                match self.store_call_result(RegCall::Value(result), a as u8) {
+                                    Some(pc) => self.pc = pc,
+                                    None => return Ok(Value::None),
+                                }
                             }
                             _ => {
                                 return Err(VmFault::NotCallable {
@@ -1590,20 +1816,33 @@ impl RegVm {
                         other => (other.to_string(), other.clone()),
                     };
                     let failure = Value::failure_with_payload(msg, payload);
-                    if let Some((handler_pc, err_reg)) = self.handler_stack.pop() {
+                    if self.handler_stack.len() > self.handler_floor
+                        && let Some((handler_pc, err_reg)) = self.handler_stack.pop()
+                    {
                         self.registers[err_reg as usize] = failure;
                         self.pc = handler_pc;
                     } else {
-                        self.registers[a] = failure;
+                        // No handler in this frame: `fail` ends the function, so the
+                        // failure is the frame's result. Storing it in the register
+                        // and continuing ran the statements after it, which is how a
+                        // bare `fail` inside an `if` fell through to the next
+                        // `return`.
+                        return Ok(failure);
                     }
                 }
                 RegOpCode::PropagateFailure => {
                     if self.registers[a].is_failure() {
                         let failure = self.registers[a].clone();
-                        if let Some((handler_pc, err_reg)) = self.handler_stack.pop() {
+                        if self.handler_stack.len() > self.handler_floor
+                            && let Some((handler_pc, err_reg)) = self.handler_stack.pop()
+                        {
                             self.registers[err_reg as usize] = failure;
                             self.pc = handler_pc;
                         } else {
+                            // No handler in this frame: the failure leaves as the
+                            // function's result. A `return fail(...)` therefore
+                            // reaches the caller as a `Failure`, which the caller's
+                            // own propagation check then routes.
                             return Ok(failure);
                         }
                     }

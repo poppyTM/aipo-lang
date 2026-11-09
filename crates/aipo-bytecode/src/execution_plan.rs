@@ -31,48 +31,9 @@ impl ExecutionPlan {
 /// # Errors
 /// Returns canonical bytecode verification errors if neither plan can be generated.
 pub fn compile_execution_plan(core: &CoreModule) -> Result<ExecutionPlan, Vec<String>> {
-    const HIGHER_ORDER_METHODS: &[&str] = &[
-        "filter",
-        "transform",
-        "map",
-        "sort_by",
-        "any",
-        "all",
-        "flat_map",
-        "reduce",
-    ];
-    let uses_higher_order = core
-        .functions
-        .iter()
-        .chain(std::iter::once(&core.top_level))
-        .any(|function| {
-            function.instructions.iter().any(|inst| {
-                matches!(
-                    inst,
-                    aipo_ir::CoreInst::GetField(name, _)
-                        if HIGHER_ORDER_METHODS.contains(&name.as_str())
-                )
-            })
-        });
-    let uses_failure_control = core
-        .functions
-        .iter()
-        .chain(std::iter::once(&core.top_level))
-        .any(|function| {
-            function
-                .instructions
-                .iter()
-                .any(|inst| matches!(inst, aipo_ir::CoreInst::PushHandler(..)))
-        });
-    let reason = if uses_higher_order {
-        "higher-order collection methods require --engine=vm".into()
-    } else if uses_failure_control {
-        "failure handlers require --engine=vm".into()
-    } else {
-        match RegEmitter::new().compile_module(core) {
-            Ok(module) => return Ok(ExecutionPlan::Register(Box::new(module))),
-            Err(reason) => reason,
-        }
+    let reason = match RegEmitter::new().compile_module(core) {
+        Ok(module) => return Ok(ExecutionPlan::Register(Box::new(module))),
+        Err(reason) => reason,
     };
     crate::compile(core).map(|module| ExecutionPlan::Canonical {
         module: Box::new(module),

@@ -838,6 +838,12 @@ impl RegEmitter {
                     defer_fixed,
                     ..
                 } => {
+                    // `defer_fixed` means the type has an `init` hook, and every type
+                    // with a hook is a rollback boundary. The register engine does not
+                    // journal field writes yet, so a violated invariant would be
+                    // reported but the mutation would survive. Refusing keeps the
+                    // canonical VM's atomic rollback instead of a half-implemented
+                    // boundary.
                     if *defer_fixed {
                         return Err("construction hooks require --engine=vm".into());
                     }
