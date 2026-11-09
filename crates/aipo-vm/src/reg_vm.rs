@@ -17,9 +17,28 @@ use std::rc::Rc;
 /// Maximum nested user-function call depth (bounds Rust stack + RAM).
 pub const REG_MAX_CALL_DEPTH: usize = 64;
 
+/// One provisional, invariant-protected field assignment.
+///
+/// Mirrors `Vm`'s `MutationEntry`: the value the field held when the frame first
+/// mutated it is kept until a stable mutable boundary verifies the instance.
+#[derive(Debug, Clone)]
+pub struct RegMutationEntry {
+    /// Instance whose direct field was assigned.
+    pub instance: std::rc::Rc<std::cell::RefCell<crate::StructInstance>>,
+    /// Name of the assigned field.
+    pub field: String,
+    /// Value the field held when the frame first mutated it.
+    pub previous: crate::Value,
+}
+
 /// A saved caller activation for nested `RegVm` calls.
 #[derive(Debug, Clone)]
 pub struct RegCallFrame {
+    /// Length of `mutation_journal` when the frame began.
+    ///
+    /// A handler that recovers discards entries journaled by frames that did not
+    /// survive, keeping the ones the surviving frame already recorded.
+    pub journal_start: usize,
     /// Instruction offset to resume in the caller.
     pub return_pc: usize,
     /// Register receiving the callee result.
@@ -81,6 +100,15 @@ pub struct RegVm {
     /// Receiver-first native methods registered by the standard library,
     /// mirroring `Vm::method_natives` so both engines bind `x.len()` alike.
     pub method_natives: HashMap<(String, String), (usize, MethodNative)>,
+    /// Provisional field mutations of guarded types, per activation.
+    ///
+    /// A guarded field write is provisional until the enclosing stable boundary
+    /// verifies it. The journal records the entry value once per (instance,
+    /// field) so a violated boundary restores what the operation started from,
+    /// matching the canonical VM's rollback.
+    pub mutation_journal: Vec<RegMutationEntry>,
+    /// Struct type names that declare an `invariant()` hook.
+    pub guarded_types: HashSet<String>,
     /// Cooperative task scheduler state (see [`crate::reg_task`]).
     pub sched: RegScheduler,
     /// Cooperative-suspend capture in flight while a suspension unwinds the
@@ -121,6 +149,8 @@ impl RegVm {
             meter_interval: DEFAULT_REG_METER_INTERVAL,
             instructions_executed: 0,
             method_natives: HashMap::new(),
+            mutation_journal: Vec::new(),
+            guarded_types: HashSet::new(),
             sched: RegScheduler::default(),
             pending_capture: None,
         }
@@ -275,6 +305,24 @@ impl RegVm {
     pub fn load_module(&mut self, module: &RegCompiledModule) {
         self.functions = module.functions.clone();
         self.struct_defs = module.struct_defs.clone();
+        self.register_module_invariants(module);
+    }
+
+    /// Records which types declare an `invariant()` hook.
+    ///
+    /// The hook is an ordinary function named `Type.invariant`, which is how the
+    /// canonical VM reaches it too. Only the *name* is kept: `CheckMutations`
+    /// re-resolves the function, so a reload replaces the predicate instead of
+    /// leaving a stale validator behind.
+    fn register_module_invariants(&mut self, module: &RegCompiledModule) {
+        self.guarded_types.clear();
+        for function in &module.functions {
+            if let Some((type_name, method)) = function.name.split_once('.')
+                && method == "invariant"
+            {
+                self.guarded_types.insert(type_name.to_string());
+            }
+        }
     }
 
     /// Executes a compiled register module's top-level script.
@@ -284,6 +332,7 @@ impl RegVm {
     pub fn run_module(&mut self, module: &RegCompiledModule) -> Result<Value, VmFault> {
         self.functions = module.functions.clone();
         self.struct_defs = module.struct_defs.clone();
+        self.register_module_invariants(module);
         self.frames.clear();
         self.upvalue_frames.clear();
         self.active_iterations.clear();
@@ -337,6 +386,7 @@ impl RegVm {
             });
         }
         self.frames.push(RegCallFrame {
+            journal_start: self.mutation_journal.len(),
             return_pc: self.pc,
             return_reg: dest,
         });
@@ -425,6 +475,8 @@ impl RegVm {
             if self.handler_stack.len() > self.handler_floor
                 && let Some((handler_pc, err_reg)) = self.handler_stack.pop()
             {
+                let base = self.frames.last().map_or(0, |f| f.journal_start);
+                self.mutation_journal.truncate(base);
                 self.registers[err_reg as usize] = failure;
                 return Some(handler_pc);
             }
@@ -947,6 +999,29 @@ impl RegVm {
                     let new_val = self.registers[val_reg].clone();
                     match &self.registers[a] {
                         Value::Struct(inst) => {
+                            // A guarded write is provisional until the enclosing
+                            // boundary verifies it, so the entry value is kept once
+                            // per (instance, field).
+                            let type_name = inst.borrow().type_name.clone();
+                            if self.guarded_types.contains(&type_name) {
+                                let already = self.mutation_journal.iter().any(|entry| {
+                                    std::rc::Rc::ptr_eq(&entry.instance, inst)
+                                        && entry.field == field_name
+                                });
+                                if !already {
+                                    let field = field_name.to_string();
+                                    let previous = inst
+                                        .borrow()
+                                        .get_field(&field)
+                                        .cloned()
+                                        .unwrap_or(Value::None);
+                                    self.mutation_journal.push(RegMutationEntry {
+                                        instance: std::rc::Rc::clone(inst),
+                                        field,
+                                        previous,
+                                    });
+                                }
+                            }
                             inst.borrow_mut().set_field(field_name, new_val)?;
                         }
                         Value::Dict(d) => {
@@ -1819,6 +1894,10 @@ impl RegVm {
                     if self.handler_stack.len() > self.handler_floor
                         && let Some((handler_pc, err_reg)) = self.handler_stack.pop()
                     {
+                        // Recovery discards entries journaled by frames that did not
+                        // survive, keeping the surviving frame's own entries.
+                        let base = self.frames.last().map_or(0, |f| f.journal_start);
+                        self.mutation_journal.truncate(base);
                         self.registers[err_reg as usize] = failure;
                         self.pc = handler_pc;
                     } else {
@@ -1836,6 +1915,8 @@ impl RegVm {
                         if self.handler_stack.len() > self.handler_floor
                             && let Some((handler_pc, err_reg)) = self.handler_stack.pop()
                         {
+                            let base = self.frames.last().map_or(0, |f| f.journal_start);
+                            self.mutation_journal.truncate(base);
                             self.registers[err_reg as usize] = failure;
                             self.pc = handler_pc;
                         } else {
@@ -2014,9 +2095,71 @@ impl RegVm {
                     *filled.borrow_mut() = Value::Closure(closure);
                 }
                 RegOpCode::CheckMutations => {
-                    // The register engine does not journal invariant-protected field
-                    // assignments, so a stable boundary has nothing to commit or roll back
-                    // yet. The instruction is kept so emitted boundaries stay balanced.
+                    // A stable mutable boundary: every journaled instance is checked,
+                    // and a violated predicate restores the direct fields of all of
+                    // them before the failure propagates.
+                    if !self.mutation_journal.is_empty() {
+                        let mut instances: Vec<std::rc::Rc<std::cell::RefCell<StructInstance>>> =
+                            Vec::new();
+                        for entry in &self.mutation_journal {
+                            if !instances
+                                .iter()
+                                .any(|seen| std::rc::Rc::ptr_eq(seen, &entry.instance))
+                            {
+                                instances.push(std::rc::Rc::clone(&entry.instance));
+                            }
+                        }
+                        let mut violation = None;
+                        for instance in &instances {
+                            let type_name = instance.borrow().type_name.clone();
+                            let hook = format!("{type_name}.invariant");
+                            let Some(func_idx) = self.functions.iter().position(|f| f.name == hook)
+                            else {
+                                continue;
+                            };
+                            let receiver = Value::Struct(std::rc::Rc::clone(instance));
+                            let outcome = self.call_with_closure(
+                                &Value::Function {
+                                    entry_ip: func_idx as u32,
+                                    arity: 1,
+                                    is_async: false,
+                                },
+                                std::slice::from_ref(&receiver),
+                            );
+                            match outcome {
+                                Ok(Value::Bool(true)) => {}
+                                Ok(_) | Err(_) => {
+                                    violation = Some(format!(
+                                        "invariant() of {type_name} did not hold after mutation"
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        match violation {
+                            None => self.mutation_journal.clear(),
+                            Some(message) => {
+                                for entry in self.mutation_journal.iter().rev() {
+                                    entry
+                                        .instance
+                                        .borrow_mut()
+                                        .restore_field(&entry.field, entry.previous.clone());
+                                }
+                                self.mutation_journal.clear();
+                                let failure = Value::failure_with_payload(message, Value::None);
+                                if self.handler_stack.len() > self.handler_floor
+                                    && let Some((handler_pc, err_reg)) = self.handler_stack.pop()
+                                {
+                                    let base = self.frames.last().map_or(0, |f| f.journal_start);
+                                    self.mutation_journal.truncate(base);
+                                    self.registers[err_reg as usize] = failure;
+                                    self.pc = handler_pc;
+                                } else {
+                                    return Ok(failure);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -833,22 +833,7 @@ impl RegEmitter {
                     count.checked_mul(2).ok_or("dictionary operand overflow")?,
                     1,
                 ),
-                CoreInst::BuildStruct {
-                    field_count,
-                    defer_fixed,
-                    ..
-                } => {
-                    // `defer_fixed` means the type has an `init` hook, and every type
-                    // with a hook is a rollback boundary. The register engine does not
-                    // journal field writes yet, so a violated invariant would be
-                    // reported but the mutation would survive. Refusing keeps the
-                    // canonical VM's atomic rollback instead of a half-implemented
-                    // boundary.
-                    if *defer_fixed {
-                        return Err("construction hooks require --engine=vm".into());
-                    }
-                    (*field_count, 1)
-                }
+                CoreInst::BuildStruct { field_count, .. } => (*field_count, 1),
                 CoreInst::Call { arg_count, .. } => {
                     (arg_count.checked_add(1).ok_or("call operand overflow")?, 1)
                 }
