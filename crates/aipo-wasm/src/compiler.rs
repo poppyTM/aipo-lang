@@ -1102,10 +1102,18 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
     // `Int(text)` reports the same wording the VM uses, which quotes the offending
     // text. The two fragments are interned here because they belong to the helper
     // rather than to any expression in the program.
+    //
+    // The empty string is interned too: the accumulator of `join`/`format` starts
+    // from a real zero-length string. Seeding with pointer 0 would read whatever
+    // occupies linear-memory offset 0 as a length, which is how `join` used to
+    // prepend stray bytes taken from unrelated data.
     for text in [
+        "",
         INT_PARSE_PREFIX,
         "\"",
+        "..",
         "math.clamp bounds are inverted",
+        BYTE_RANGE_MESSAGE,
         INVARIANT_PREFIX,
         INVARIANT_SUFFIX,
     ] {
@@ -1723,6 +1731,22 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         (dict_get_func_idx, dict_get_type_idx, dict_get_fn_type),
     );
 
+    // Function 15b: `__aipo_dict_lookup(dict: i32, key: i64) -> i64`
+    let dict_lookup_fn_type =
+        WasmFnType::new(vec![WasmType::I32, WasmType::I64], vec![WasmType::I64]);
+    let dict_lookup_type_idx = emitter.add_type(dict_lookup_fn_type.clone());
+    let dict_lookup_fn = build_dict_lookup_function();
+    let dict_lookup_func_idx = emitter.add_function(dict_lookup_type_idx, dict_lookup_fn);
+    emitter.export_function("__aipo_dict_lookup", dict_lookup_func_idx);
+    functions.insert(
+        "__aipo_dict_lookup".to_string(),
+        (
+            dict_lookup_func_idx,
+            dict_lookup_type_idx,
+            dict_lookup_fn_type,
+        ),
+    );
+
     // Function 16: `__aipo_dict_len(dict: i32) -> i64`
     let dict_len_fn_type = WasmFnType::new(vec![WasmType::I32], vec![WasmType::I64]);
     let dict_len_type_idx = emitter.add_type(dict_len_fn_type.clone());
@@ -1962,8 +1986,12 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
     // Function 19.9f: `__aipo_str_join(sep: i32, list: i32) -> i32`
     let str_join_fn_type = WasmFnType::new(vec![WasmType::I32, WasmType::I32], vec![WasmType::I32]);
     let str_join_type_idx = emitter.add_type(str_join_fn_type.clone());
-    let str_join_fn =
-        build_str_join_function(list_len_func_idx, list_get_func_idx, str_concat_func_idx);
+    let str_join_fn = build_str_join_function(
+        list_len_func_idx,
+        list_get_func_idx,
+        str_concat_func_idx,
+        static_strings.get("").copied().unwrap_or_default(),
+    );
     let str_join_func_idx = emitter.add_function(str_join_type_idx, str_join_fn);
     emitter.export_function("__aipo_str_join", str_join_func_idx);
     functions.insert(
@@ -1991,7 +2019,11 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         vec![WasmType::I32],
     );
     let str_replace_type_idx = emitter.add_type(str_replace_fn_type.clone());
-    let str_replace_fn = build_str_replace_function(str_copy_func_idx, str_concat_func_idx);
+    let str_replace_fn = build_str_replace_function(
+        str_copy_func_idx,
+        str_concat_func_idx,
+        static_strings.get("").copied().unwrap_or_default(),
+    );
     let str_replace_func_idx = emitter.add_function(str_replace_type_idx, str_replace_fn);
     emitter.export_function("__aipo_str_replace", str_replace_func_idx);
     functions.insert(
@@ -2095,6 +2127,7 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         string_hash_func_idx,
         dict_get_func_idx,
         int_to_str_func_idx,
+        static_strings.get("").copied().unwrap_or_default(),
     );
     let str_format_func_idx = emitter.add_function(str_format_type_idx, str_format_fn);
     emitter.export_function("__aipo_str_format", str_format_func_idx);
@@ -3601,6 +3634,7 @@ fn compile_function_body(
     for (prefix, ty) in [
         ("__f64_temp_", WasmType::F64),
         ("__i64_temp_", WasmType::I64),
+        ("__i32_temp_", WasmType::I32),
     ] {
         for d in 0..8 {
             let idx = (params.len() + declared_locals.len()) as u32;
@@ -4289,6 +4323,19 @@ fn compile_stmts(
                                 }
                                 func.instruction(&Instruction::I32Const(0));
                                 func.instruction(&Instruction::GlobalSet(journal.live));
+                                // Setting the status flag is not enough: the statement
+                                // still runs. Canon unwinds to the nearest `attempt`
+                                // handler as soon as the invariant fails, so the branch
+                                // is emitted here. `emit_failure_check` would branch one
+                                // frame short: this code already sits inside the
+                                // invariant `If`, which that helper does not know about.
+                                if control_stack
+                                    .iter()
+                                    .rev()
+                                    .any(|frame| *frame == ControlFrame::AttemptHandler)
+                                {
+                                    func.instruction(&Instruction::Br(1));
+                                }
                                 func.instruction(&Instruction::End);
                             }
                         }
@@ -6779,6 +6826,33 @@ fn compile_print_arg(
                 LocalKind::Bool => {
                     coerce_type(func, actual_ty, WasmType::I32);
                     func.instruction(&Instruction::Call(io.print_bool_idx));
+                }
+                LocalKind::Range => {
+                    // A `Range` is a handle, not a string: printing it through the
+                    // string path emitted the header length as text. Canon renders
+                    // it as `start..end`, so the two bounds are read back and the
+                    // dots are printed between them.
+                    let staged = locals[&format!("__i32_temp_{}", call_depth.min(7))].0;
+                    coerce_type(func, actual_ty, WasmType::I32);
+                    func.instruction(&Instruction::LocalSet(staged));
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::I64Load(MemArg {
+                        offset: 0,
+                        align: 3,
+                        memory_index: 0,
+                    }));
+                    func.instruction(&Instruction::Call(io.print_int_idx));
+                    func.instruction(&Instruction::I32Const(
+                        static_strings.get("..").copied().unwrap_or_default(),
+                    ));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::I64Load(MemArg {
+                        offset: 8,
+                        align: 3,
+                        memory_index: 0,
+                    }));
+                    func.instruction(&Instruction::Call(io.print_int_idx));
                 }
                 _ => match actual_ty {
                     WasmType::F64 => {
@@ -9391,7 +9465,27 @@ fn compile_expr(
                 return Ok(WasmType::I64);
             }
 
-            // Case 0.44: `time.<fn>(...)` module calls (approximated).
+            // Case 0.44: `time.<fn>(...)` module calls.
+            //
+            // `time.now()`/`time.monotonic()` are host capabilities, and a Wasm
+            // module has no clock to read. Returning 0.0 made `> 0.0` false and
+            // made `total_seconds()` fall through to an indirect call that trapped
+            // with "uninitialized element". Refusing is the documented boundary:
+            // the CLI profile installs a clock, the Wasm target does not.
+            if let HirExpr::Dot(base, _method_name, _) = &**callee
+                && let HirExpr::Identifier(mod_name, _) = &**base
+                && mod_name == "time"
+                && !locals.contains_key(mod_name)
+            {
+                return Err(WasmCompileError::UnsupportedExpr {
+                    message: "`time` reads a host clock, which the WebAssembly target \
+                              does not install"
+                        .into(),
+                    span: *span,
+                });
+            }
+
+            // Case 0.44b: `time.<fn>(...)` module calls (approximated).
             if let HirExpr::Dot(base, _method_name, _) = &**callee
                 && let HirExpr::Identifier(mod_name, _) = &**base
                 && mod_name == "time"
@@ -9505,6 +9599,75 @@ fn compile_expr(
                     let prop = HirExpr::Dot(receiver.clone(), "len".to_string(), *dot_span);
                     return compile_expr(
                         &prop,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    );
+                }
+            }
+
+            // Case 0.79: receive-form method calls.
+            //
+            // Canon spells a module operation both ways (`string.split(s, ",")`
+            // and `s.split(",")`). Everything below implements the module form, so
+            // a receiver call is rewritten to it before dispatch: the receiver
+            // becomes the first argument and the module name comes from the
+            // receiver's kind. Without this, `"a,b".split(",")` fell through to
+            // "unknown field on struct".
+            if let HirExpr::Dot(receiver, method_name, method_span) = &**callee {
+                let receiver_kind =
+                    infer_expr_kind(receiver, locals, functions, table_indices, anon_map);
+                let module_name = match &receiver_kind {
+                    LocalKind::String => Some("string"),
+                    _ => None,
+                };
+                if let Some(module) = module_name
+                    && !locals.contains_key(module)
+                    && matches!(
+                        method_name.as_str(),
+                        "trim"
+                            | "upper"
+                            | "lower"
+                            | "find"
+                            | "len"
+                            | "byte_len"
+                            | "starts_with"
+                            | "ends_with"
+                            | "contains"
+                            | "reverse"
+                            | "capitalize"
+                            | "split"
+                            | "join"
+                            | "replace"
+                            | "format"
+                    )
+                {
+                    let rewritten_callee = HirExpr::Dot(
+                        Box::new(HirExpr::Identifier(module.to_string(), *method_span)),
+                        method_name.clone(),
+                        *method_span,
+                    );
+                    let mut rewritten_args = Vec::with_capacity(args.len() + 1);
+                    rewritten_args.push(aipo_hir::HirCallArg {
+                        name: None,
+                        value: (**receiver).clone(),
+                        span: *method_span,
+                    });
+                    rewritten_args.extend(args.iter().cloned());
+                    let rewritten =
+                        HirExpr::Call(Box::new(rewritten_callee), rewritten_args, *span);
+                    return compile_expr(
+                        &rewritten,
                         func,
                         locals,
                         functions,
@@ -10179,6 +10342,77 @@ fn compile_expr(
                 }
             }
 
+            // Case 0.82b: Dict `.get(...)`
+            //
+            // Canon has two reads with different contracts: `d[k]` faults on a
+            // missing key and `d.get(k)` returns `none`. The module helpers model
+            // both, so the receiver form maps onto the lookup helper.
+            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+                && method_name == "get"
+                && args.len() == 1
+            {
+                let receiver_kind =
+                    infer_expr_kind(receiver, locals, functions, table_indices, anon_map);
+                if matches!(receiver_kind, LocalKind::Dict(..)) {
+                    let (dict_get_idx, _, _) = functions["__aipo_dict_lookup"];
+                    let (string_hash_idx, _, _) = functions["__aipo_string_hash"];
+                    let r_ty = compile_expr(
+                        receiver,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, r_ty, WasmType::I32);
+                    let key_expr = &args[0].value;
+                    let key_kind =
+                        infer_expr_kind(key_expr, locals, functions, table_indices, anon_map);
+                    let k_ty = compile_expr(
+                        key_expr,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    if matches!(key_kind, LocalKind::String) {
+                        coerce_type(func, k_ty, WasmType::I32);
+                        func.instruction(&Instruction::Call(string_hash_idx));
+                    } else {
+                        coerce_type(func, k_ty, WasmType::I64);
+                    }
+                    func.instruction(&Instruction::Call(dict_get_idx));
+                    // `none` is the zero sentinel here, so a stored `0` and an
+                    // absent key are the same value. Returning either would report
+                    // the wrong answer for the other case, so this contract is left
+                    // to the canonical VM until the backend has a tagged none.
+                    let _ = dict_get_idx;
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: "`dict.get` cannot distinguish `none` from a stored \
+                                  `0` in this backend; use --engine=vm"
+                            .into(),
+                        span: *span,
+                    });
+                }
+            }
+
             // Case 0.83: Dict `.is_empty()`, `.remove(key)`, `.keys()`, `.values()`
             if let HirExpr::Dot(receiver, method_name, _) = &**callee {
                 let receiver_kind =
@@ -10846,6 +11080,42 @@ fn compile_expr(
                             }
                         }
                     }
+
+                    // Canon makes an out-of-range `Byte` a recoverable `Failure`,
+                    // not a wrap-around. The staged value lives in the same `i64`
+                    // scratch family the `math` helpers use, keyed by call depth so
+                    // nested `Byte(...)` calls do not overwrite each other.
+                    let byte_slot = locals[&format!("__i64_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::LocalSet(byte_slot));
+                    func.instruction(&Instruction::LocalGet(byte_slot));
+                    func.instruction(&Instruction::I64Const(0));
+                    func.instruction(&Instruction::I64LtS);
+                    func.instruction(&Instruction::LocalGet(byte_slot));
+                    func.instruction(&Instruction::I64Const(BYTE_MAX));
+                    func.instruction(&Instruction::I64GtS);
+                    func.instruction(&Instruction::I32Or);
+                    func.instruction(&Instruction::If(BlockType::Empty));
+                    func.instruction(&Instruction::I32Const(
+                        static_strings
+                            .get(BYTE_RANGE_MESSAGE)
+                            .copied()
+                            .unwrap_or_default(),
+                    ));
+                    func.instruction(&Instruction::GlobalSet(
+                        async_helpers.fail_globals.message_idx,
+                    ));
+                    func.instruction(&Instruction::I32Const(1));
+                    func.instruction(&Instruction::GlobalSet(
+                        async_helpers.fail_globals.status_idx,
+                    ));
+                    func.instruction(&Instruction::I64Const(0));
+                    func.instruction(&Instruction::LocalSet(byte_slot));
+                    func.instruction(&Instruction::End);
+
+                    // The expression's own value is left on the stack; on the
+                    // failure path it is zero and the pending status is what the
+                    // caller actually branches on.
+                    func.instruction(&Instruction::LocalGet(byte_slot));
                     return Ok(WasmType::I64);
                 }
                 if func_name == "Bytes" && args.len() == 1 {
@@ -11873,7 +12143,7 @@ fn compile_expr(
                 }
             }
         }
-        HirExpr::OrElse(left, right, _) => {
+        HirExpr::OrElse(left, right, span) => {
             // `a or_else b`: evaluate `a`; if a failure is pending, clear the
             // flag and evaluate `b` instead.
             //
@@ -11881,6 +12151,17 @@ fn compile_expr(
             // i64 result on the stack, so the `if` type-checks regardless of
             // which branch runs.
             let result_ty = infer_expr_type(left, locals, functions, structs, table_indices)?;
+            // `or_else` is dynamically typed: canon lets `Int or_else String`
+            // yield either. Wasm has one static type per expression, so a
+            // heterogeneous fallback cannot be represented without boxing.
+            // Refusing is honest; picking a side silently printed the string
+            // pointer as a number.
+            if infer_expr_type(right, locals, functions, structs, table_indices)? != result_ty {
+                return Err(WasmCompileError::UnsupportedExpr {
+                    message: "`or_else` with operands of different types".into(),
+                    span: *span,
+                });
+            }
             let fg = async_helpers.fail_globals;
             // Staging slot for the primary value. Indexed by call nesting, which
             // bounds how deeply `or_else` can appear inside itself; using a

@@ -301,6 +301,8 @@ pub(super) fn infer_expr_kind(
                 LocalKind::Struct(name) => Some(name.as_str()),
                 _ => None,
             };
+            // `dict.get` is refused: see `infer_expr_kind`'s note on the zero
+            // sentinel making a stored `0` and an absent key indistinguishable.
             functions
                 .field_kinds
                 .get(field)
@@ -637,6 +639,11 @@ pub(super) fn infer_expr_kind(
                 if method_name == "find" {
                     return LocalKind::Nullable(Box::new(LocalKind::Int));
                 }
+                // `dict.get(key)` is the optional read. The backend stores `none`
+                // as the zero sentinel, so `d.get("a")` with `a = 0` and a missing
+                // key are indistinguishable; printing either as `none` would be a
+                // lie for the other. The call is refused at the receiver site
+                // instead (see the `get` arm in the compiler).
                 if method_name == "split" {
                     return LocalKind::List(Box::new(LocalKind::String));
                 }
@@ -645,6 +652,15 @@ pub(super) fn infer_expr_kind(
                 {
                     // `keys` yields the key kind; `values` yields the stored values.
                     let element = match (&rec_kind, method_name.as_str()) {
+                        // A dictionary built by `{}` and filled later has no learned key
+                        // kind, but every key the backend can hash is a `String`. Leaving
+                        // it `Unknown` made `counts[w]` compare the key handle as an
+                        // `i64`, so indexing by a key from `keys()` always missed.
+                        (LocalKind::Dict(key, _), "keys")
+                            if matches!(**key, LocalKind::Unknown) =>
+                        {
+                            LocalKind::String
+                        }
                         (LocalKind::Dict(key, _), "keys") => (**key).clone(),
                         (LocalKind::Dict(_, value), _) => (**value).clone(),
                         _ => LocalKind::Unknown,

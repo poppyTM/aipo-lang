@@ -708,6 +708,79 @@ pub(super) fn build_dict_get_function() -> Function {
     func
 }
 
+/// Builds `__aipo_dict_lookup(dict: i32, key: i64) -> i64`.
+///
+/// The optional read: a missing key yields `0`, which the backend's `none`
+/// sentinel represents. `__aipo_dict_get` is the strict form (`dict[key]`), which
+/// faults instead, so the two contracts stay separate.
+pub(super) fn build_dict_lookup_function() -> Function {
+    // locals: 0=dict, 1=key, 2=index, 3=entry_count
+    let mut func = Function::new([(2, ValType::I32)]);
+
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(3));
+
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::LocalSet(2));
+
+    func.instruction(&Instruction::Block(BlockType::Empty));
+    func.instruction(&Instruction::Loop(BlockType::Empty));
+
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::I32GeS);
+    func.instruction(&Instruction::BrIf(1));
+
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Const(24));
+    func.instruction(&Instruction::I32Mul);
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Const(8));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I64Load(MemArg {
+        offset: 0,
+        align: 3,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I64Eq);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Const(24));
+    func.instruction(&Instruction::I32Mul);
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Const(8));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I64Load(MemArg {
+        offset: 16,
+        align: 3,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::LocalSet(2));
+    func.instruction(&Instruction::Br(0));
+
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::End);
+
+    // Absence is data here: `dict.get(key)` returns `none`.
+    func.instruction(&Instruction::I64Const(0));
+    func.instruction(&Instruction::End);
+    func
+}
+
 /// Builds `__aipo_dict_len(dict: i32) -> i64`.
 pub(super) fn build_dict_len_function() -> Function {
     let mut func = Function::new([]);
@@ -2655,6 +2728,12 @@ pub(super) const INT_PARSE_PREFIX: &str = "invalid integer text: \"";
 pub(super) const INVARIANT_PREFIX: &str = "invariant() of ";
 pub(super) const INVARIANT_SUFFIX: &str = " did not hold after mutation";
 
+/// Message `Byte(value)` reports when the value is outside `0..=255`.
+pub(super) const BYTE_RANGE_MESSAGE: &str = "Byte value is outside the range 0..=255";
+
+/// Inclusive upper bound of a `Byte`, mirroring `aipo_vm::convert::BYTE_MAX`.
+pub(super) const BYTE_MAX: i64 = 255;
+
 pub(super) fn build_str_to_int_function(
     failure_status_global: u32,
     failure_message_global: u32,
@@ -3180,6 +3259,7 @@ pub(super) fn build_str_format_function(
     hash_idx: u32,
     dict_get_idx: u32,
     int_to_str_idx: u32,
+    empty_ptr: i32,
 ) -> Function {
     // params: 0=template, 1=dict
     // locals: 2=len, 3=out, 4=pos, 5=scan, 6=ch, 7=piece_start, 8=key, 9=value
@@ -3193,9 +3273,8 @@ pub(super) fn build_str_format_function(
     }));
     func.instruction(&Instruction::LocalSet(3));
 
-    func.instruction(&Instruction::I32Const(0));
-    func.instruction(&Instruction::I32Const(0));
-    func.instruction(&Instruction::Call(concat_idx));
+    // The accumulator starts as a real empty string, not pointer 0.
+    func.instruction(&Instruction::I32Const(empty_ptr));
     func.instruction(&Instruction::LocalSet(4));
 
     func.instruction(&Instruction::I32Const(0));
@@ -3381,6 +3460,7 @@ pub(super) fn build_str_join_function(
     list_len_idx: u32,
     list_get_idx: u32,
     concat_idx: u32,
+    empty_ptr: i32,
 ) -> Function {
     // params: 0=sep, 1=list
     // locals: 2=len, 3=i, 4=acc, 5=elem
@@ -3391,10 +3471,9 @@ pub(super) fn build_str_join_function(
     func.instruction(&Instruction::I32WrapI64);
     func.instruction(&Instruction::LocalSet(2));
 
-    // Start from the empty string so the first concatenation has a left operand.
-    func.instruction(&Instruction::I32Const(0));
-    func.instruction(&Instruction::I32Const(0));
-    func.instruction(&Instruction::Call(concat_idx));
+    // Start from a real empty string: pointer 0 is not a string, and reading it
+    // as one takes whatever sits at memory offset 0 as the length.
+    func.instruction(&Instruction::I32Const(empty_ptr));
     func.instruction(&Instruction::LocalSet(4));
 
     func.instruction(&Instruction::I32Const(0));
@@ -3443,7 +3522,11 @@ pub(super) fn build_str_join_function(
 ///
 /// Replaces every non-overlapping occurrence of `from`. The piece before each
 /// match and the replacement are concatenated onto the accumulator.
-pub(super) fn build_str_replace_function(copy_idx: u32, concat_idx: u32) -> Function {
+pub(super) fn build_str_replace_function(
+    copy_idx: u32,
+    concat_idx: u32,
+    empty_ptr: i32,
+) -> Function {
     // params: 0=text, 1=from, 2=to
     // locals: 3=len, 4=from_len, 5=pos, 6=acc, 7=i, 8=match, 9=piece_start
     let mut func = Function::new([(7, ValType::I32)]);
@@ -3463,9 +3546,7 @@ pub(super) fn build_str_replace_function(copy_idx: u32, concat_idx: u32) -> Func
     }));
     func.instruction(&Instruction::LocalSet(4));
 
-    func.instruction(&Instruction::I32Const(0));
-    func.instruction(&Instruction::I32Const(0));
-    func.instruction(&Instruction::Call(concat_idx));
+    func.instruction(&Instruction::I32Const(empty_ptr));
     func.instruction(&Instruction::LocalSet(6));
 
     // An empty pattern has no meaningful replacement, so the text is unchanged.
