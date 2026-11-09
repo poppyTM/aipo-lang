@@ -1976,12 +1976,27 @@ impl RegVm {
                     let bx = inst.bx() as usize;
                     let (type_name, nullable, position, operations) =
                         match (self.constants.get(bx), self.constants.get(bx + 1)) {
-                            (Some(Value::String(t)), Some(Value::String(p))) => (
-                                (**t).clone(),
-                                op == RegOpCode::AssertContractNullable,
-                                (**p).clone(),
-                                Vec::new(),
-                            ),
+                            (Some(Value::String(t)), Some(Value::String(p))) => {
+                                // Bx+2 carries the interface's operations as
+                                // `name/arity` pairs; an empty string means the contract
+                                // names a core type or a struct.
+                                let operations = match self.constants.get(bx + 2) {
+                                    Some(Value::String(encoded)) if !encoded.is_empty() => encoded
+                                        .split('\u{1}')
+                                        .filter_map(|entry| {
+                                            let (name, arity) = entry.rsplit_once('/')?;
+                                            Some((name.to_string(), arity.parse().ok()?))
+                                        })
+                                        .collect(),
+                                    _ => Vec::new(),
+                                };
+                                (
+                                    (**t).clone(),
+                                    op == RegOpCode::AssertContractNullable,
+                                    (**p).clone(),
+                                    operations,
+                                )
+                            }
                             _ => {
                                 let contract =
                                     self.contracts.get(bx).cloned().ok_or_else(|| {
@@ -2019,13 +2034,24 @@ impl RegVm {
                     }
                     if !skippable && !matches!(value, Value::None) {
                         for (operation, declared) in &operations {
-                            if let Some(actual) = self.operation_arity(&value, operation)
-                                && actual != *declared
-                            {
+                            let actual = self.operation_arity(&value, operation);
+                            if actual != Some(*declared) {
+                                // The contract names the caller-visible arity: the
+                                // receiver is not an argument at the call site, so a
+                                // same-named operation of another arity is a different
+                                // signature, not a match.
+                                let actual_name = match &value {
+                                    Value::Struct(instance) => instance.borrow().type_name.clone(),
+                                    other => other.type_name().to_string(),
+                                };
+                                let found = match actual {
+                                    Some(arity) => format!("{actual_name}.{operation}/{arity}"),
+                                    None => format!("{actual_name} without '{operation}'"),
+                                };
                                 return Err(VmFault::ContractViolation {
                                     position: position.clone(),
                                     expected: format!("{type_name}.{operation}/{declared}"),
-                                    actual: format!("{}.{operation}/{actual}", value.type_name()),
+                                    actual: found,
                                 });
                             }
                         }

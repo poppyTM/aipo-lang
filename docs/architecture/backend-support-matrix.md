@@ -16,7 +16,7 @@
 | Backend | Cobertura nativa | Fallback | Saída igual | Observação |
 | --- | ---: | ---: | ---: | --- |
 | Stack VM | 36/36 | 0 | 36/36 | Referência de semântica |
-| RegVM | 32/36 | 4/36 | 36/36 | Fallback: closures e `fn` aninhado com captura, funções async. `init`/`invariant` com rollback de mutação agora rodam nativos (journal por ativação) |
+| RegVM | 33/36 | 3/36 | 36/36 | Fallback: closures e `fn` aninhado com captura, funções async. `init`/`invariant` com rollback, contratos de interface com operações, `attempt`/`or_else` e métodos de ordem superior rodam nativos |
 | JavaScript | 36/36 | 0 | 36/36 | Bundle ESM; requer Node com ESM |
 | WebAssembly | 30/36 | — | 30/36 | Subset; falhas de compilação emitem `AIPO_COMPILE_WASM_UNSUPPORTED`. Cobre `init`/`invariant` com rollback de mutação, módulo `string` completo (incluindo normalização NFC, case folding e trim Unicode), `Dict` posicional, `await`/`task.spawn`/`task.all` e contratos `T?`. Limites (declarados, não silenciosos): `fn` aninhado ou closure que captura variável do frame externo e combinadores async que exigem agendador. Cada um é recusado com `AIPO_COMPILE_WASM_UNSUPPORTED` e a receita `use --engine=vm`, em vez de produzir saída diferente da VM |
 

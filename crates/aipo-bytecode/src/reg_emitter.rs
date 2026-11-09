@@ -528,14 +528,20 @@ impl RegEmitter {
                     operations,
                     ..
                 } => {
-                    if !operations.is_empty() {
-                        return Err("structural interface contracts require --engine=vm".into());
-                    }
                     // Keep these constants adjacent; normal deduplication cannot
-                    // preserve the Bx+1 position operand contract.
+                    // preserve the Bx+1 position operand contract. An interface
+                    // contract adds a third slot holding `name/arity` pairs joined by
+                    // `\u{1}`, so the interpreter can check the operations the
+                    // interface declares without a second descriptor pool.
                     let index = self.constants.len();
                     self.constants.push(Constant::String(type_name.clone()));
                     self.constants.push(Constant::String(position.clone()));
+                    let encoded = operations
+                        .iter()
+                        .map(|(name, arity)| format!("{name}/{arity}"))
+                        .collect::<Vec<_>>()
+                        .join("\u{1}");
+                    self.constants.push(Constant::String(encoded));
                     let opcode = if *nullable {
                         RegOpCode::AssertContractNullable
                     } else {
@@ -809,12 +815,7 @@ impl RegEmitter {
                 | CoreInst::PropagateFailure(..)
                 | CoreInst::Await(..)
                 | CoreInst::SealStruct(..) => (1, 1),
-                CoreInst::AssertContract { operations, .. } => {
-                    if !operations.is_empty() {
-                        return Err("structural interface contracts require --engine=vm".into());
-                    }
-                    (1, 1)
-                }
+                CoreInst::AssertContract { .. } => (1, 1),
                 CoreInst::Dup(..) => (1, 2),
                 // The register engine keeps every local in a flat register, so it has no
                 // place for a shared cell. A captured mutable binding needs the canonical
