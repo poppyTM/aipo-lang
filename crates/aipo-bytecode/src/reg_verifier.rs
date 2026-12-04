@@ -31,10 +31,7 @@ impl RegVerifier {
     /// # Errors
     /// Returns a diagnostic containing the function and instruction offset.
     pub fn verify_function(function: &RegCompiledFunction, functions: usize) -> Result<(), String> {
-        if function.is_async
-            || !(1..=256).contains(&function.num_registers)
-            || function.arity > function.num_registers
-        {
+        if !(1..=256).contains(&function.num_registers) || function.arity > function.num_registers {
             return Err(format!("{}: invalid register metadata", function.name));
         }
         Self::verify_code(

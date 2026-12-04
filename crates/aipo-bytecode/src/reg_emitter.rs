@@ -85,12 +85,6 @@ impl RegEmitter {
     /// Rejects unsupported IR and values that cannot fit the fixed instruction encoding.
     #[allow(unused_assignments)]
     pub fn compile_function(mut self, func: &CoreFunction) -> Result<RegCompiledFunction, String> {
-        if func.is_async {
-            return Err(format!(
-                "function `{}` requires async or closure support; use --engine=vm",
-                func.name
-            ));
-        }
         let heights = Self::stack_heights(func)?;
         let mut slot_map = HashMap::new();
         for (i, param) in func.params.iter().enumerate() {

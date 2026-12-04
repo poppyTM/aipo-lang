@@ -52,23 +52,30 @@ fn register_and_stack_agree_on_every_conformance_program() {
 }
 
 #[test]
-fn plan_selects_the_register_backend_for_a_supported_program() {
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/conformance/programs/01_hello.aipo");
-    let output = Command::new(env!("CARGO_BIN_EXE_aipo"))
-        .arg("plan")
-        .arg(&source)
-        .env("AIPOLANG", "en")
-        .output()
-        .expect("run aipo plan");
-    assert!(
-        output.status.success(),
-        "plan failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let plan = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        plan.contains("\"engine\":\"reg\""),
-        "expected a native register plan, got: {plan}"
-    );
+fn plan_selects_the_register_backend_for_every_conformance_program() {
+    // The corpus is the vendor's own evidence that the register engine covers the
+    // language. A silent fallback here would hide a whole feature behind a slower
+    // engine, so the plan itself is asserted, not only the output.
+    for (source, _) in conformance_programs() {
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("program.aipo");
+        let output = Command::new(env!("CARGO_BIN_EXE_aipo"))
+            .arg("plan")
+            .arg(&source)
+            .env("AIPOLANG", "en")
+            .output()
+            .expect("run aipo plan");
+        assert!(
+            output.status.success(),
+            "plan failed for {name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let plan = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            plan.contains("\"engine\":\"reg\""),
+            "{name} fell back instead of planning natively: {plan}"
+        );
+    }
 }
