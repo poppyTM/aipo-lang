@@ -21,6 +21,8 @@ pub(super) const PANIC_KEY: i32 = 3;
 pub(super) const PANIC_TYPE: i32 = 4;
 pub(super) const PANIC_MEMORY: i32 = 5;
 pub(super) const PANIC_TYPE_MISMATCH: i32 = 6;
+/// A task was driven while it was already running: two handles await each other.
+pub(super) const PANIC_AWAIT_CYCLE: i32 = 7;
 
 /// Records `code` in the panic global and traps. The host reads it back after the
 /// trap to report the language-level diagnostic.
@@ -236,6 +238,17 @@ pub(super) fn build_task_drive_function(sig_0: u32, sig_1: u32, sig_2: u32) -> F
     func.instruction(&Instruction::I32Eq);
     func.instruction(&Instruction::If(BlockType::Empty));
     emit_trap(&mut func, PANIC_CANCELLED);
+    func.instruction(&Instruction::End);
+
+    // if status == 1 (Running) -> trap: driving a task that is already on the
+    // stack means two tasks await each other. The VM detects the cycle and
+    // faults, so recursing until the host stack dies would be a different
+    // program.
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::I32Eq);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    emit_trap(&mut func, PANIC_AWAIT_CYCLE);
     func.instruction(&Instruction::End);
 
     // mark status = 1 (Running)

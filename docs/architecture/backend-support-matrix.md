@@ -45,6 +45,7 @@ ambiente de closure.
 | invariante violada | `AIPO_RT_TYPE_MISMATCH` | código de pânico 4 |
 | memória esgotada | `AIPO_RT_OVERFLOW` | código de pânico 5 |
 | argumento de tipo errado em `string.*`/`math.*` | `AIPO_RT_TYPE_MISMATCH` | código de pânico 6, guard estático no call site |
+| ciclo de `await` entre tasks | `AIPO_RT_AWAIT_CYCLE` | código de pânico 7, guarda no driver quando a task já está `Running` |
 | falha não tratada ao fim do programa | `AIPO_RT_FAILURE_UNCAUGHT` | `__aipo_failure_status`/`__aipo_failure_msg` lidos depois de `__top_level__` |
 | divisão por zero | `AIPO_RT_DIV_ZERO` | trap nomeado no runner |
 | combustível esgotado | `AIPO_RT_OVERFLOW` | trap nomeado no runner |
@@ -56,24 +57,27 @@ Wasmtime — o runner só nomeia o que o emissor marcou.
 
 ## Limites residuais do WebAssembly
 
-Medição de 2026-12-04 sobre os 30 fixtures de `docs/conformance/diagnostics`: a VM de pilha,
-a RegVM e o bundle JS reportam os 30; o Wasm reporta 22. As oito diferenças são conhecidas:
+Medição de 2026-12-04 sobre os 30 fixtures de `docs/conformance/diagnostics`: os quatro
+motores distinguem os 30. O Wasm reporta 23 com o mesmo código de diagnóstico da VM de pilha e
+recusa os outros 7 na compilação, com `AIPO_COMPILE_WASM_UNSUPPORTED` declarado em vez de
+executar com outra saída:
 
 | Fixture | Situação | Motivo |
 | --- | --- | --- |
-| `08_runtime_mutation_during_iteration` | executa até o fim sem detectar | falta guarda de mutação durante iteração |
-| `13_runtime_return_contract` | executa até o fim sem detectar | sem tag de tipo para conferir o contrato de retorno |
-| `17_runtime_interface_contract` | executa até o fim sem detectar | conferência estrutural de interface exige tag de tipo |
-| `18_runtime_interface_arity` | executa até o fim sem detectar | idem |
-| `27_runtime_await_cycle` | trap bruto do Wasmtime | sem detecção de ciclo de `await` |
-| `12_runtime_contract_violation` | recusa na compilação | `AIPO_COMPILE_WASM_UNSUPPORTED` nomeia a violação de contrato em vez de executá-la |
-| `21_runtime_overflow_literal` | recusa na compilação | `AIPO_COMPILE_WASM_UNSUPPORTED` recusa o literal fora da faixa `Int` |
-| `22_runtime_overflow_unrepresentable` | recusa na compilação | `AIPO_COMPILE_WASM_UNSUPPORTED` recusa o literal inválido |
+| `08_runtime_mutation_during_iteration` | recusa na compilação | corpo de `each` muta a coleção que itera |
+| `12_runtime_contract_violation` | recusa na compilação | argumento contradiz o contrato de parâmetro |
+| `13_runtime_return_contract` | recusa na compilação | local pode guardar tipo incompatível com o contrato de retorno |
+| `17_runtime_interface_contract` | recusa na compilação | struct não expõe a operação declarada pela interface |
+| `18_runtime_interface_arity` | recusa na compilação | operação da interface com aridade diferente |
+| `21_runtime_overflow_literal` | recusa na compilação | literal fora da faixa `Int` |
+| `22_runtime_overflow_unrepresentable` | recusa na compilação | literal não representável |
 
-As três recusas são declaradas, não saída divergente: o backend se nega a produzir um binário
-que não reproduziria a semântica da VM. Os cinco casos executados sem detectar são os que
-faltam para paridade completa de diagnóstico — hoje eles produzem saída onde a VM encerra com
-falha, então não use o Wasm como referência de contrato nesses casos.
+A recusa é declarada, não saída divergente: o backend se nega a produzir um binário que não
+reproduziria a semântica da VM. As checagens são as que o fonte prova — mutação direta da
+coleção iterada, struct conhecido contra interface, e o conjunto de tipos que um local pode
+guardar em cada retorno. O que depende de identidade de runtime (mutação por chamada
+indireta, ciclo construído em tempo de execução) continua sendo verificado pela VM, não pelo
+Wasm.
 
 ## Outros subsistemas
 

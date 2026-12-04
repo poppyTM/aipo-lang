@@ -24,6 +24,16 @@ fn run(source_code: &str) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
+fn compile_error(source_code: &str) -> String {
+    let source = Source::new(SourceId::next(), "test.aipo", source_code);
+    let (ast, diagnostics) = parse(&source);
+    assert!(diagnostics.is_empty(), "parse diagnostics: {diagnostics:?}");
+    let hir = lower(ast);
+    compile_hir(&hir)
+        .expect_err("compilation must be refused")
+        .to_string()
+}
+
 #[test]
 fn string_native_rejects_a_statically_wrong_argument() {
     let error = run(r#"io.println(string.len(42))"#).expect_err("must fault");
@@ -65,6 +75,159 @@ io.println(invalid.health)
 "#;
     let error = run(source).expect_err("must fault");
     assert!(error.contains("AIPO_RT_TYPE_MISMATCH"), "{error}");
+}
+
+#[test]
+fn interface_contract_refuses_a_struct_without_the_operation() {
+    let source = r#"
+interface Drawable {
+    fn draw(self) -> String
+}
+
+struct Circle {
+    r
+}
+
+Circle:draw(self) -> String {
+    return "circle " + String(self.r)
+}
+
+struct Blank {
+    n
+}
+
+fn render(item: Drawable) -> String {
+    return item.draw()
+}
+
+io.println(render(Circle{r = 3}))
+io.println(render(Blank{n = 1}))
+"#;
+    let error = compile_error(source);
+    assert!(error.contains("does not satisfy `Drawable`"), "{error}");
+}
+
+#[test]
+fn interface_contract_refuses_a_struct_with_the_wrong_arity() {
+    let source = r#"
+interface Drawable {
+    fn draw(self) -> String
+}
+
+struct Odd {
+    n
+}
+
+Odd:draw(self, extra: Int) -> String {
+    return "odd " + String(extra)
+}
+
+fn render(item: Drawable) -> String {
+    return item.draw()
+}
+
+io.println(render(Odd{n = 1}))
+"#;
+    let error = compile_error(source);
+    assert!(error.contains("does not satisfy `Drawable`"), "{error}");
+}
+
+#[test]
+fn interface_contract_accepts_a_conforming_struct() {
+    let source = r#"
+interface Drawable {
+    fn draw(self) -> String
+}
+
+struct Circle {
+    r
+}
+
+Circle:draw(self) -> String {
+    return "circle " + String(self.r)
+}
+
+fn render(item: Drawable) -> String {
+    return item.draw()
+}
+
+io.println(render(Circle{r = 3}))
+"#;
+    assert_eq!(run(source).expect("conforming struct runs"), "circle 3\n");
+}
+
+#[test]
+fn mutating_the_iterated_collection_is_refused() {
+    let source = "let items = [1, 2, 3]\neach item in items {\n    items.add(item)\n}\n";
+    let error = compile_error(source);
+    assert!(error.contains("mutated inside the loop"), "{error}");
+}
+
+#[test]
+fn index_assignment_inside_the_iteration_is_refused() {
+    let source = "let items = [1, 2, 3]\neach item in items {\n    items[0] = item\n}\n";
+    let error = compile_error(source);
+    assert!(error.contains("mutated inside the loop"), "{error}");
+}
+
+#[test]
+fn returning_a_local_that_can_hold_the_wrong_type_is_refused() {
+    let source = r#"
+fn pick(flag) -> Int {
+    var chosen = 1
+    if flag {
+        chosen = "not an Int"
+    }
+    return chosen
+}
+
+io.println(String(pick(true)))
+"#;
+    let error = compile_error(source);
+    assert!(
+        error.contains("return contract violation") && error.contains("`chosen`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn overwriting_a_local_back_to_the_declared_type_stays_compilable() {
+    let source = r#"
+fn pick() -> Int {
+    var chosen = 1
+    chosen = "transient"
+    chosen = 2
+    return chosen
+}
+
+io.println(pick())
+"#;
+    assert_eq!(run(source).expect("program runs"), "2\n");
+}
+
+#[test]
+fn awaiting_tasks_that_await_each_other_reports_the_cycle() {
+    let source = r#"
+var first_holder = 0
+var second_holder = 0
+
+async fn first() {
+    let other = await second_holder
+    return other
+}
+
+async fn second() {
+    let other = await first_holder
+    return other
+}
+
+first_holder = first()
+second_holder = second()
+let done = await first_holder
+io.println(done)
+"#;
+    let error = run(source).expect_err("must fault");
+    assert!(error.contains("AIPO_RT_AWAIT_CYCLE"), "{error}");
 }
 
 #[test]

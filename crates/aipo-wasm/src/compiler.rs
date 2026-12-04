@@ -162,6 +162,15 @@ pub(super) struct FunctionTable {
     /// The source binding a nested `fn` body calls itself through, so recursion
     /// inside the closure reads the record the creation site stored.
     pub(super) self_binding: HashMap<String, String>,
+    /// Required operations of each interface, as caller-visible arities.
+    ///
+    /// Canon makes an interface structural: a value satisfies it by exposing the
+    /// operations it names. The runtime asks that question at the boundary, but
+    /// Wasm has no tagged values, so the backend answers it statically when the
+    /// argument is a declared struct and refuses what could only fault later.
+    pub(super) interfaces: HashMap<String, Vec<(String, usize)>>,
+    /// Operations each type exposes through `impl` and `Type::[fn]`, by type name.
+    pub(super) type_operations: HashMap<String, Vec<(String, usize)>>,
 }
 
 impl FunctionTable {
@@ -188,6 +197,47 @@ impl FunctionTable {
                 _ => {}
             }
         }
+
+        let mut interfaces: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+        let mut type_operations: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+        for item in &program.items {
+            match item {
+                HirItem::Interface(decl) => {
+                    interfaces.insert(
+                        decl.name.clone(),
+                        decl.methods
+                            .iter()
+                            .map(|method| {
+                                (method.name.clone(), caller_visible_arity(&method.params))
+                            })
+                            .collect(),
+                    );
+                }
+                HirItem::Impl(imp) => {
+                    let operations = type_operations.entry(imp.target.clone()).or_default();
+                    for method in &imp.methods {
+                        operations
+                            .push((method.name.clone(), caller_visible_arity(&method.params)));
+                    }
+                }
+                HirItem::Batch(binding) => {
+                    for function_name in &binding.functions {
+                        let Some(source) = program.items.iter().find_map(|it| match it {
+                            HirItem::Fn(decl) if &decl.name == function_name => Some(decl),
+                            _ => None,
+                        }) else {
+                            continue;
+                        };
+                        type_operations
+                            .entry(binding.target.clone())
+                            .or_default()
+                            .push((function_name.clone(), caller_visible_arity(&source.params)));
+                    }
+                }
+                _ => {}
+            }
+        }
+
         Self {
             symbols: HashMap::new(),
             global_bindings: program
@@ -259,6 +309,8 @@ impl FunctionTable {
             captures: HashMap::new(),
             boxed: HashMap::new(),
             self_binding: HashMap::new(),
+            interfaces,
+            type_operations,
             defaults: program
                 .items
                 .iter()
@@ -569,7 +621,16 @@ fn check_declared_contracts(
                     _ => true,
                 }
             }
-            // An interface or a type this backend cannot prove: leave it to runtime.
+            // An interface contract: canon checks structurally that the value
+            // exposes every declared operation with the same caller-visible
+            // arity. A statically-known struct can be answered here; anything
+            // else is left to the runtime, which still performs the check.
+            (LocalKind::Struct(actual), interface)
+                if functions.interfaces.contains_key(interface) =>
+            {
+                !satisfies_interface(functions, actual, interface)
+            }
+            // A type this backend cannot prove: leave it to runtime.
             _ => false,
         };
         if violated {
@@ -588,6 +649,512 @@ fn check_declared_contracts(
         }
     }
     Ok(())
+}
+
+/// Methods that structurally mutate their receiver.
+///
+/// Canon makes mutating a collection while it is being iterated a fault, however
+/// the mutation is spelled. Wasm cannot observe the iteration set the way the VM
+/// does, so the direct form is refused at compile time instead of running on.
+const MUTATING_METHODS: [&str; 6] = [
+    "add",
+    "insert",
+    "remove",
+    "remove_at",
+    "remove_last",
+    "clear",
+];
+
+/// Refuses an `each` body that directly mutates the collection it iterates.
+///
+/// The VM raises `MutationDuringIteration` when the iterated value's structure
+/// changes, so a program shaped like this can only fault. Refusing it up front
+/// keeps Wasm from printing output the VM never produces. Only the proved case is
+/// refused: the iterable has to be a bare identifier and the mutation has to name
+/// that same identifier without it being shadowed.
+fn refuse_mutation_during_iteration(program: &HirProgram) -> Result<(), WasmCompileError> {
+    let mut items: Vec<&[HirStmt]> = vec![&program.statements];
+    for item in &program.items {
+        match item {
+            HirItem::Fn(decl) => items.push(&decl.body),
+            HirItem::Impl(imp) => {
+                for method in &imp.methods {
+                    items.push(&method.body);
+                }
+                if let Some(init) = &imp.init {
+                    items.push(&init.body);
+                }
+                if let Some(invariant) = &imp.invariant {
+                    items.push(&invariant.body);
+                }
+            }
+            _ => {}
+        }
+    }
+    for body in items {
+        walk_iteration_mutation(body)?;
+    }
+    Ok(())
+}
+
+fn walk_iteration_mutation(stmts: &[HirStmt]) -> Result<(), WasmCompileError> {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Each(bindings, iterable, body, span) => {
+                if let HirExpr::Identifier(name, _) = iterable
+                    && !bindings.iter().any(|binding| binding == name)
+                    && body_mutates_identifier(body, name)
+                {
+                    return Err(WasmCompileError::UnsupportedStmt {
+                        message: format!("`{name}` is mutated inside the loop that iterates it"),
+                        span: *span,
+                    });
+                }
+                walk_iteration_mutation(body)?;
+            }
+            HirStmt::If(s) => {
+                walk_iteration_mutation(&s.then_branch)?;
+                for (_, branch) in &s.elif_branches {
+                    walk_iteration_mutation(branch)?;
+                }
+                if let Some(branch) = &s.else_branch {
+                    walk_iteration_mutation(branch)?;
+                }
+            }
+            HirStmt::Match(s) => {
+                for arm in &s.when_arms {
+                    walk_iteration_mutation(&arm.body)?;
+                }
+                if let Some(arm) = &s.else_arm {
+                    walk_iteration_mutation(arm)?;
+                }
+            }
+            HirStmt::Loop(body, _)
+            | HirStmt::While(_, body, _)
+            | HirStmt::Repeat(_, _, body, _) => walk_iteration_mutation(body)?,
+            HirStmt::Attempt(attempt) => {
+                walk_iteration_mutation(&attempt.body)?;
+                walk_iteration_mutation(&attempt.handler)?;
+            }
+            HirStmt::FnDecl(decl) => walk_iteration_mutation(&decl.body)?,
+            HirStmt::AwaitDo(body, _) => walk_iteration_mutation(body)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether the loop body provably mutates `name` through that identifier.
+///
+/// A rebinding of the same name hides the iterated collection, so the body is
+/// left alone in that case rather than refusing the wrong program.
+fn body_mutates_identifier(stmts: &[HirStmt], name: &str) -> bool {
+    if rebinds_name(stmts, name) {
+        return false;
+    }
+    stmts.iter().any(|stmt| stmt_mutates_identifier(stmt, name))
+}
+
+fn rebinds_name(stmts: &[HirStmt], name: &str) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        HirStmt::Let(bound, ..) | HirStmt::Var(bound, ..) => bound == name,
+        HirStmt::Each(bindings, ..) => bindings.iter().any(|binding| binding == name),
+        HirStmt::Repeat(_, Some(binding), ..) => binding == name,
+        HirStmt::FnDecl(decl) => decl.name == name,
+        HirStmt::Attempt(attempt) => attempt.error_binding.as_deref() == Some(name),
+        _ => false,
+    })
+}
+
+fn stmt_mutates_identifier(stmt: &HirStmt, name: &str) -> bool {
+    match stmt {
+        HirStmt::Expr(expr) => expr_mutates_identifier(expr, name),
+        HirStmt::Let(_, expr, _) | HirStmt::Var(_, expr, _) => expr_mutates_identifier(expr, name),
+        HirStmt::Assign(target, value, _) | HirStmt::CompoundAssign(_, target, value, _) => {
+            matches!(
+                target,
+                HirExpr::Index(base, _, _)
+                    if matches!(&**base, HirExpr::Identifier(bound, _) if bound == name)
+            ) || expr_mutates_identifier(target, name)
+                || expr_mutates_identifier(value, name)
+        }
+        HirStmt::Return(Some(expr), _) | HirStmt::Fail(expr, _) => {
+            expr_mutates_identifier(expr, name)
+        }
+        HirStmt::If(s) => {
+            expr_mutates_identifier(&s.condition, name)
+                || body_mutates_identifier(&s.then_branch, name)
+                || s.elif_branches.iter().any(|(condition, branch)| {
+                    expr_mutates_identifier(condition, name)
+                        || body_mutates_identifier(branch, name)
+                })
+                || s.else_branch
+                    .as_ref()
+                    .is_some_and(|branch| body_mutates_identifier(branch, name))
+        }
+        HirStmt::Match(s) => {
+            expr_mutates_identifier(&s.target, name)
+                || s.when_arms.iter().any(|arm| {
+                    arm.patterns.iter().any(|pattern| match pattern {
+                        aipo_hir::HirMatchPattern::Value(expr) => {
+                            expr_mutates_identifier(expr, name)
+                        }
+                        _ => false,
+                    }) || arm
+                        .guard
+                        .as_ref()
+                        .is_some_and(|guard| expr_mutates_identifier(guard, name))
+                        || body_mutates_identifier(&arm.body, name)
+                })
+                || s.else_arm
+                    .as_ref()
+                    .is_some_and(|arm| body_mutates_identifier(arm, name))
+        }
+        HirStmt::Loop(body, _) => body_mutates_identifier(body, name),
+        HirStmt::While(condition, body, _) => {
+            expr_mutates_identifier(condition, name) || body_mutates_identifier(body, name)
+        }
+        HirStmt::Repeat(count, binding, body, _) => {
+            expr_mutates_identifier(count, name)
+                || (binding.as_deref() != Some(name) && body_mutates_identifier(body, name))
+        }
+        HirStmt::Each(bindings, iterable, body, _) => {
+            expr_mutates_identifier(iterable, name)
+                || (!bindings.iter().any(|binding| binding == name)
+                    && body_mutates_identifier(body, name))
+        }
+        HirStmt::Attempt(attempt) => {
+            body_mutates_identifier(&attempt.body, name)
+                || (attempt.error_binding.as_deref() != Some(name)
+                    && body_mutates_identifier(&attempt.handler, name))
+        }
+        HirStmt::AwaitDo(body, _) => body_mutates_identifier(body, name),
+        _ => false,
+    }
+}
+
+fn expr_mutates_identifier(expr: &HirExpr, name: &str) -> bool {
+    match expr {
+        HirExpr::Call(callee, args, _) => {
+            matches!(
+                &**callee,
+                HirExpr::Dot(receiver, method, _)
+                    if matches!(&**receiver, HirExpr::Identifier(bound, _) if bound == name)
+                        && MUTATING_METHODS.contains(&method.as_str())
+            ) || expr_mutates_identifier(callee, name)
+                || args
+                    .iter()
+                    .any(|argument| expr_mutates_identifier(&argument.value, name))
+        }
+        HirExpr::Unary(_, inner, _)
+        | HirExpr::Dot(inner, _, _)
+        | HirExpr::QuestionDot(inner, _, _)
+        | HirExpr::Await(inner, _)
+        | HirExpr::Try(inner, _)
+        | HirExpr::With(inner, _, _) => expr_mutates_identifier(inner, name),
+        HirExpr::Binary(_, left, right, _) => {
+            expr_mutates_identifier(left, name) || expr_mutates_identifier(right, name)
+        }
+        HirExpr::Index(base, index, _) => {
+            expr_mutates_identifier(base, name) || expr_mutates_identifier(index, name)
+        }
+        HirExpr::List(items, _) => items.iter().any(|item| expr_mutates_identifier(item, name)),
+        HirExpr::Dict(entries, _) => entries.iter().any(|(key, value)| {
+            expr_mutates_identifier(key, name) || expr_mutates_identifier(value, name)
+        }),
+        HirExpr::Construct(_, fields, _) => fields
+            .iter()
+            .any(|(_, value)| expr_mutates_identifier(value, name)),
+        HirExpr::If(condition, then_value, else_value, _) => {
+            expr_mutates_identifier(condition, name)
+                || expr_mutates_identifier(then_value, name)
+                || expr_mutates_identifier(else_value, name)
+        }
+        HirExpr::OrElse(left, right, _) => {
+            expr_mutates_identifier(left, name) || expr_mutates_identifier(right, name)
+        }
+        HirExpr::Fn(_) | HirExpr::Literal(..) | HirExpr::Identifier(..) => false,
+    }
+}
+
+/// The concrete kinds an expression can hold, as far as the source proves.
+///
+/// An empty result means unknown: the caller must then not refuse, because a
+/// kind the backend cannot see is not evidence of a contract violation.
+fn static_expr_kinds(expr: &HirExpr, env: &HashMap<String, Vec<LocalKind>>) -> Vec<LocalKind> {
+    match expr {
+        HirExpr::Literal(literal, _) => match literal {
+            Literal::Int(_) => vec![LocalKind::Int],
+            Literal::Float(_) => vec![LocalKind::Float],
+            Literal::Bool(_) => vec![LocalKind::Bool],
+            Literal::String(..) => vec![LocalKind::String],
+            Literal::None => vec![LocalKind::None],
+        },
+        HirExpr::Identifier(name, _) => env.get(name).cloned().unwrap_or_default(),
+        HirExpr::List(..) => vec![LocalKind::List(Box::new(LocalKind::Unknown))],
+        HirExpr::Dict(..) => vec![LocalKind::Dict(
+            Box::new(LocalKind::Unknown),
+            Box::new(LocalKind::Unknown),
+        )],
+        HirExpr::Construct(name, _, _) => vec![LocalKind::Struct(name.clone())],
+        HirExpr::Unary(UnaryOp::Not, _, _) => vec![LocalKind::Bool],
+        HirExpr::Unary(_, inner, _) => static_expr_kinds(inner, env),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a possible kind is compatible with a written return contract.
+///
+/// Unknown kinds always pass: refusing one would reject programs that are valid
+/// at runtime, which is worse than the remaining dynamic check the VM performs.
+fn return_contract_holds(annotation: &aipo_ast::TypeAnnotation, kinds: &[LocalKind]) -> bool {
+    kinds.iter().all(|kind| {
+        if annotation.is_nullable && matches!(kind, LocalKind::None) {
+            return true;
+        }
+        match (kind, annotation.name.as_str()) {
+            (LocalKind::Unknown | LocalKind::Nullable(_), _) | (LocalKind::None, _) => true,
+            (kind, "Int") => matches!(kind, LocalKind::Int),
+            (kind, "Float") => matches!(kind, LocalKind::Float),
+            (kind, "Bool") => matches!(kind, LocalKind::Bool),
+            (kind, "String") => matches!(kind, LocalKind::String),
+            (kind, "Bytes") => matches!(kind, LocalKind::Bytes),
+            (kind, "List") => matches!(kind, LocalKind::List(_)),
+            (kind, "Dict") => matches!(kind, LocalKind::Dict(..)),
+            (kind, "Range") => matches!(kind, LocalKind::Range),
+            (kind, "Task") => matches!(kind, LocalKind::Task),
+            (LocalKind::Struct(actual), nominal) => {
+                actual == nominal
+                    || actual
+                        .split_once('.')
+                        .is_some_and(|(parent, _)| parent == nominal)
+            }
+            // A non-struct may still satisfy a nominal contract through runtime
+            // dispatch, so the backend does not claim a violation it cannot prove.
+            _ => true,
+        }
+    })
+}
+
+/// Refuses a `return` of a local whose possible kinds contradict the written
+/// return contract.
+///
+/// Wasm carries no runtime tags, so the VM's return-boundary check has no
+/// counterpart here. What the source *does* prove is enough for the direct case:
+/// a local that can hold a `String` cannot be returned as `Int`. The walk keeps
+/// one kind set per local and unions them at branches, so a value overwritten in
+/// straight line stays precise; a local assigned inside a loop is dropped,
+/// because the loop may not run and refusal would then reject a valid program.
+fn refuse_return_contract_violations(program: &HirProgram) -> Result<(), WasmCompileError> {
+    let mut functions: Vec<&HirFunctionDecl> = Vec::new();
+    for item in &program.items {
+        match item {
+            HirItem::Fn(decl) => functions.push(decl),
+            HirItem::Impl(imp) => {
+                functions.extend(imp.methods.iter());
+                functions.extend(imp.init.iter());
+                functions.extend(imp.invariant.iter());
+            }
+            _ => {}
+        }
+    }
+    for function in functions {
+        let Some(annotation) = &function.return_type else {
+            continue;
+        };
+        check_return_contract(&function.body, annotation, &mut HashMap::new())?;
+    }
+    Ok(())
+}
+
+fn check_return_contract(
+    stmts: &[HirStmt],
+    annotation: &aipo_ast::TypeAnnotation,
+    env: &mut HashMap<String, Vec<LocalKind>>,
+) -> Result<(), WasmCompileError> {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Let(name, expr, _) | HirStmt::Var(name, expr, _) => {
+                let kinds = static_expr_kinds(expr, env);
+                if kinds.is_empty() {
+                    env.remove(name);
+                } else {
+                    env.insert(name.clone(), kinds);
+                }
+            }
+            HirStmt::Assign(HirExpr::Identifier(name, _), expr, _) => {
+                let kinds = static_expr_kinds(expr, env);
+                if kinds.is_empty() {
+                    env.remove(name);
+                } else {
+                    env.insert(name.clone(), kinds);
+                }
+            }
+            HirStmt::Return(Some(HirExpr::Identifier(name, _)), span) => {
+                if let Some(kinds) = env.get(name)
+                    && !return_contract_holds(annotation, kinds)
+                {
+                    return Err(WasmCompileError::UnsupportedStmt {
+                        message: format!(
+                            "return contract violation: `{name}` can hold {} but the function returns `{}`",
+                            kinds
+                                .iter()
+                                .map(kind_label)
+                                .collect::<Vec<_>>()
+                                .join(" or "),
+                            annotation.name
+                        ),
+                        span: *span,
+                    });
+                }
+            }
+            HirStmt::If(s) => {
+                let mut then_env = env.clone();
+                check_return_contract(&s.then_branch, annotation, &mut then_env)?;
+                let mut else_env = env.clone();
+                for (_, branch) in &s.elif_branches {
+                    check_return_contract(branch, annotation, &mut else_env)?;
+                }
+                if let Some(branch) = &s.else_branch {
+                    check_return_contract(branch, annotation, &mut else_env)?;
+                }
+                merge_kind_env(env, &then_env, &else_env);
+            }
+            HirStmt::Match(s) => {
+                let mut merged = env.clone();
+                for arm in &s.when_arms {
+                    let mut arm_env = env.clone();
+                    check_return_contract(&arm.body, annotation, &mut arm_env)?;
+                    let snapshot = merged.clone();
+                    merge_kind_env(&mut merged, &snapshot, &arm_env);
+                }
+                if let Some(arm) = &s.else_arm {
+                    let mut arm_env = env.clone();
+                    check_return_contract(arm, annotation, &mut arm_env)?;
+                    let snapshot = merged.clone();
+                    merge_kind_env(&mut merged, &snapshot, &arm_env);
+                }
+                *env = merged;
+            }
+            HirStmt::Attempt(attempt) => {
+                let mut body_env = env.clone();
+                check_return_contract(&attempt.body, annotation, &mut body_env)?;
+                let mut handler_env = env.clone();
+                check_return_contract(&attempt.handler, annotation, &mut handler_env)?;
+                merge_kind_env(env, &body_env, &handler_env);
+            }
+            HirStmt::AwaitDo(body, _) => {
+                check_return_contract(body, annotation, env)?;
+            }
+            // A loop may run zero times and a nested function runs elsewhere, so
+            // its assignments cannot prove a fault at this return site.
+            HirStmt::Loop(body, _)
+            | HirStmt::While(_, body, _)
+            | HirStmt::Repeat(_, _, body, _)
+            | HirStmt::Each(_, _, body, _) => {
+                let mut assigned = HashSet::new();
+                collect_assigned_names(body, &mut assigned);
+                for name in assigned {
+                    env.remove(&name);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Unions the possible kinds of every local across two branches.
+fn merge_kind_env(
+    target: &mut HashMap<String, Vec<LocalKind>>,
+    left: &HashMap<String, Vec<LocalKind>>,
+    right: &HashMap<String, Vec<LocalKind>>,
+) {
+    // Only names that already existed before the branch are merged: a binding
+    // declared inside one arm is scoped to it and must not leak a kind into the
+    // code after the branch.
+    let names: Vec<String> = target.keys().cloned().collect();
+    for name in names {
+        let mut kinds = Vec::new();
+        for source in [left, right] {
+            if let Some(found) = source.get(&name) {
+                for kind in found {
+                    if !kinds.contains(kind) {
+                        kinds.push(kind.clone());
+                    }
+                }
+            }
+        }
+        if kinds.is_empty() {
+            target.remove(&name);
+        } else {
+            target.insert(name, kinds);
+        }
+    }
+}
+
+fn collect_assigned_names(stmts: &[HirStmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Let(name, ..) | HirStmt::Var(name, ..) => {
+                out.insert(name.clone());
+            }
+            HirStmt::Assign(HirExpr::Identifier(name, _), _, _) => {
+                out.insert(name.clone());
+            }
+            HirStmt::If(s) => {
+                collect_assigned_names(&s.then_branch, out);
+                for (_, branch) in &s.elif_branches {
+                    collect_assigned_names(branch, out);
+                }
+                if let Some(branch) = &s.else_branch {
+                    collect_assigned_names(branch, out);
+                }
+            }
+            HirStmt::Match(s) => {
+                for arm in &s.when_arms {
+                    collect_assigned_names(&arm.body, out);
+                }
+                if let Some(arm) = &s.else_arm {
+                    collect_assigned_names(arm, out);
+                }
+            }
+            HirStmt::Loop(body, _)
+            | HirStmt::While(_, body, _)
+            | HirStmt::Repeat(_, _, body, _)
+            | HirStmt::Each(_, _, body, _)
+            | HirStmt::AwaitDo(body, _) => collect_assigned_names(body, out),
+            HirStmt::Attempt(attempt) => {
+                collect_assigned_names(&attempt.body, out);
+                collect_assigned_names(&attempt.handler, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Number of arguments a caller passes, which excludes the receiver.
+fn caller_visible_arity(params: &[HirParam]) -> usize {
+    params.iter().filter(|param| !param.is_self).count()
+}
+
+/// Whether a declared struct exposes every operation an interface requires.
+///
+/// The runtime resolves operations by name and arity; a struct's come from its
+/// `impl` block and from `Type::[fn]` bindings, so those are the only sources
+/// that can satisfy the contract here.
+fn satisfies_interface(functions: &FunctionTable, actual: &str, interface: &str) -> bool {
+    let Some(required) = functions.interfaces.get(interface) else {
+        return true;
+    };
+    let provided = functions.type_operations.get(actual);
+    required.iter().all(|(name, arity)| {
+        provided.is_some_and(|operations| {
+            operations
+                .iter()
+                .any(|(operation, operation_arity)| operation == name && operation_arity == arity)
+        })
+    })
 }
 
 /// Names a [`LocalKind`] the way a fault message reads.
@@ -868,6 +1435,8 @@ fn refine_module_dict_kinds(
 /// Returns a [`WasmCompileError`] if an unsupported language construct, unknown variable,
 /// or type mismatch is encountered.
 pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
+    refuse_mutation_during_iteration(program)?;
+    refuse_return_contract_violations(program)?;
     let mut emitter = WasmEmitter::new();
     let mut functions = FunctionTable::new(program);
     let mut structs = HashMap::new();
