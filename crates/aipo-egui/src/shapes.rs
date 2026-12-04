@@ -74,6 +74,7 @@ pub fn shape_to_value(clipped: &ClippedShape) -> Value {
                     shape_to_value(&ClippedShape {
                         clip_rect: clipped.clip_rect,
                         shape: s.clone(),
+                        transform_after_tessellation: clipped.transform_after_tessellation,
                     })
                 })
                 .collect();
@@ -186,6 +187,30 @@ pub fn shape_to_value(clipped: &ClippedShape) -> Value {
             entries.push((
                 str_val("stroke_width"),
                 Value::Float(f64::from(ellipse.stroke.width)),
+            ));
+        }
+        Shape::Band(band) => {
+            entries.push((str_val("type"), str_val("band")));
+            let mut points = Vec::with_capacity(band.points.len());
+            for point in &band.points {
+                points.push(Value::List(Rc::new(RefCell::new(
+                    (vec![
+                        Value::Float(f64::from(point.x)),
+                        Value::Float(f64::from(point.y.min)),
+                        Value::Float(f64::from(point.y.max)),
+                    ])
+                    .into(),
+                ))));
+            }
+            entries.push((
+                str_val("points"),
+                Value::List(Rc::new(RefCell::new((points).into()))),
+            ));
+            entries.push((str_val("fill"), color_to_value(band.fill)));
+            entries.push((str_val("stroke_color"), color_to_value(band.stroke.color)));
+            entries.push((
+                str_val("stroke_width"),
+                Value::Float(f64::from(band.stroke.width)),
             ));
         }
         Shape::QuadraticBezier(bez) => {

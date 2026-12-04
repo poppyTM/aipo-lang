@@ -555,6 +555,22 @@ impl RegVm {
                 }
                 Ok(Value::Bool(true))
             }
+            // `reduce(initial, f)` folds left: the accumulator is the first
+            // argument and the callable the second, unlike the unary methods above.
+            "reduce" => {
+                let mut acc = args.first().cloned().unwrap_or(Value::None);
+                let callable = args.get(1).cloned().unwrap_or(Value::None);
+                if acc.is_failure() {
+                    return Ok(acc);
+                }
+                for item in &items {
+                    acc = self.call_with_closure(&callable, &[acc, item.clone()])?;
+                    if acc.is_failure() {
+                        break;
+                    }
+                }
+                Ok(acc)
+            }
             "sort_by" => {
                 let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
                 for item in &items {

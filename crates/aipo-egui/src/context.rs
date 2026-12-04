@@ -128,6 +128,7 @@ impl EguiSession {
                 delta: vec2(options.scroll_x, options.scroll_y),
                 modifiers: Default::default(),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
             });
         }
 
@@ -137,7 +138,7 @@ impl EguiSession {
         self.ui_stack.clear();
 
         // Push root screen UI
-        let root_id = Id::new("__root_screen__");
+        let root_id = Id::unique("__root_screen__");
         let root_builder = UiBuilder::default().max_rect(screen_rect);
         let root_ui = Ui::new(self.ctx.clone(), root_id, root_builder);
         self.ui_stack.push(root_ui);
@@ -216,7 +217,7 @@ impl EguiSession {
         }
 
         self.window_counter += 1;
-        let window_id = Id::new(title).with(self.window_counter);
+        let window_id = Id::unique(title).with(self.window_counter);
         let rect = Rect::from_min_size(pos2(x, y), vec2(width.max(100.0), height.max(50.0)));
 
         let builder = UiBuilder::default().max_rect(rect);

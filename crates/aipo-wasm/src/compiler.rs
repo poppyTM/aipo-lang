@@ -3958,6 +3958,13 @@ fn collect_frame_captures(
     )?;
 
     for decl in func_decls {
+        // A closure's frame is analyzed recursively by `analyze_frame`, which
+        // knows the cells it captures from its creation site. Re-analyzing it here
+        // with only its own body would drop those captures and leave the body
+        // reading unbound names.
+        if decl.name.contains("__anon_fn_") {
+            continue;
+        }
         let mut locals = HashMap::new();
         let mut declared = Vec::new();
         seed_frame_params(&decl.name, &decl.params, functions, structs, &mut locals);
