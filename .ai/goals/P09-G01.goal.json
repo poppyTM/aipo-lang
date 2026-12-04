@@ -21,7 +21,11 @@
     "P07-G03",
     "P08-G01"
   ],
-  "evidence": [],
+  "evidence": [
+    "EV-P09-G01-TEST",
+    "EV-P09-G01-GATE",
+    "EV-P09-G01-REVIEW"
+  ],
   "gates": {
     "build": "required",
     "documentation_impact": "required",
@@ -55,6 +59,27 @@
       "from": "LOCKED",
       "reason": "",
       "to": "EXECUTING"
+    },
+    {
+      "at": "2026-12-04T21:09:31.127957297Z",
+      "event": "state-transition",
+      "from": "EXECUTING",
+      "reason": "",
+      "to": "VERIFYING"
+    },
+    {
+      "at": "2026-12-04T21:09:31.133399812Z",
+      "event": "state-transition",
+      "from": "VERIFYING",
+      "reason": "",
+      "to": "REVIEWING"
+    },
+    {
+      "at": "2026-12-04T21:10:51.927766139Z",
+      "event": "state-transition",
+      "from": "REVIEWING",
+      "reason": "",
+      "to": "DONE"
     }
   ],
   "id": "P09-G01",
@@ -70,6 +95,6 @@
   "objective": "Close the language feature and backend parity gaps for Wasm and RegVM, with differential tests and no undocumented fallback or unsupported construct.",
   "phase": "P09",
   "revision": 1,
-  "state": "EXECUTING",
+  "state": "DONE",
   "title": "Wasm and RegVM parity completion"
 }
