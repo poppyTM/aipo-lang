@@ -290,6 +290,25 @@ impl WasmRunner {
             })
             .map_err(|e| WasmRuntimeError::Instantiation(e.to_string()))?;
 
+        // Host clock. Wall time is epoch seconds; monotonic time counts from the
+        // first read, which is the only guarantee `time.monotonic()` makes.
+        linker
+            .func_wrap("aipo_host", "now_seconds", || -> f64 {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+            })
+            .map_err(|e| WasmRuntimeError::Instantiation(e.to_string()))?;
+        linker
+            .func_wrap("aipo_host", "monotonic_seconds", || -> f64 {
+                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                START
+                    .get_or_init(std::time::Instant::now)
+                    .elapsed()
+                    .as_secs_f64()
+            })
+            .map_err(|e| WasmRuntimeError::Instantiation(e.to_string()))?;
+
         let result = (|| -> Result<i64, WasmRuntimeError> {
             let instance = linker
                 .instantiate(&mut store, &module)

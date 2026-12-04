@@ -71,6 +71,7 @@ pub(super) fn collect_param_kinds(
     func_decls: &[HirFunctionDecl],
     functions: &FunctionTable,
     structs: &HashMap<String, StructLayout>,
+    anon_map: &HashMap<SourceSpan, String>,
 ) -> HashMap<String, Vec<Option<LocalKind>>> {
     let mut hints: HashMap<String, Vec<Option<LocalKind>>> = HashMap::new();
     for _ in 0..3 {
@@ -97,6 +98,7 @@ pub(super) fn collect_param_kinds(
                 &mut hints,
                 functions,
                 structs,
+                anon_map,
                 &mut changed,
             );
         }
@@ -107,6 +109,7 @@ pub(super) fn collect_param_kinds(
             &mut hints,
             functions,
             structs,
+            anon_map,
             &mut changed,
         );
         if !changed {
@@ -117,79 +120,115 @@ pub(super) fn collect_param_kinds(
 }
 
 /// Records the argument kinds of every call and keeps the local environment current.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn walk_param_kinds(
     stmts: &[HirStmt],
     env: &mut HashMap<String, LocalKind>,
     hints: &mut HashMap<String, Vec<Option<LocalKind>>>,
     functions: &FunctionTable,
     structs: &HashMap<String, StructLayout>,
+    anon_map: &HashMap<SourceSpan, String>,
     changed: &mut bool,
 ) {
     for stmt in stmts {
         match stmt {
             HirStmt::Let(name, expr, _) | HirStmt::Var(name, expr, _) => {
-                let kind = kind_with_env(expr, env, functions, structs);
+                let kind = kind_with_env(expr, env, functions, structs, anon_map);
                 env.insert(name.clone(), kind);
-                walk_param_kinds_expr(expr, env, hints, functions, structs, changed);
+                walk_param_kinds_expr(expr, env, hints, functions, structs, anon_map, changed);
             }
             HirStmt::Assign(_, expr, _) | HirStmt::CompoundAssign(_, _, expr, _) => {
-                walk_param_kinds_expr(expr, env, hints, functions, structs, changed);
+                walk_param_kinds_expr(expr, env, hints, functions, structs, anon_map, changed);
             }
             HirStmt::Expr(expr) | HirStmt::Return(Some(expr), _) | HirStmt::Fail(expr, _) => {
-                walk_param_kinds_expr(expr, env, hints, functions, structs, changed);
+                walk_param_kinds_expr(expr, env, hints, functions, structs, anon_map, changed);
             }
             HirStmt::If(s) => {
-                walk_param_kinds_expr(&s.condition, env, hints, functions, structs, changed);
-                walk_param_kinds(&s.then_branch, env, hints, functions, structs, changed);
+                walk_param_kinds_expr(
+                    &s.condition,
+                    env,
+                    hints,
+                    functions,
+                    structs,
+                    anon_map,
+                    changed,
+                );
+                walk_param_kinds(
+                    &s.then_branch,
+                    env,
+                    hints,
+                    functions,
+                    structs,
+                    anon_map,
+                    changed,
+                );
                 for (cond, body) in &s.elif_branches {
-                    walk_param_kinds_expr(cond, env, hints, functions, structs, changed);
-                    walk_param_kinds(body, env, hints, functions, structs, changed);
+                    walk_param_kinds_expr(cond, env, hints, functions, structs, anon_map, changed);
+                    walk_param_kinds(body, env, hints, functions, structs, anon_map, changed);
                 }
                 if let Some(body) = &s.else_branch {
-                    walk_param_kinds(body, env, hints, functions, structs, changed);
+                    walk_param_kinds(body, env, hints, functions, structs, anon_map, changed);
                 }
             }
             HirStmt::While(cond, body, _) => {
-                walk_param_kinds_expr(cond, env, hints, functions, structs, changed);
-                walk_param_kinds(body, env, hints, functions, structs, changed);
+                walk_param_kinds_expr(cond, env, hints, functions, structs, anon_map, changed);
+                walk_param_kinds(body, env, hints, functions, structs, anon_map, changed);
             }
             HirStmt::Loop(body, _) => {
-                walk_param_kinds(body, env, hints, functions, structs, changed);
+                walk_param_kinds(body, env, hints, functions, structs, anon_map, changed);
             }
             HirStmt::Repeat(count, _, body, _) => {
-                walk_param_kinds_expr(count, env, hints, functions, structs, changed);
-                walk_param_kinds(body, env, hints, functions, structs, changed);
+                walk_param_kinds_expr(count, env, hints, functions, structs, anon_map, changed);
+                walk_param_kinds(body, env, hints, functions, structs, anon_map, changed);
             }
             HirStmt::Each(vars, iterable, body, _) => {
-                walk_param_kinds_expr(iterable, env, hints, functions, structs, changed);
-                let element = match kind_with_env(iterable, env, functions, structs) {
+                walk_param_kinds_expr(iterable, env, hints, functions, structs, anon_map, changed);
+                let element = match kind_with_env(iterable, env, functions, structs, anon_map) {
                     LocalKind::List(element) => (*element).clone(),
                     _ => LocalKind::Unknown,
                 };
                 for var in vars {
                     env.insert(var.clone(), element.clone());
                 }
-                walk_param_kinds(body, env, hints, functions, structs, changed);
+                walk_param_kinds(body, env, hints, functions, structs, anon_map, changed);
             }
             HirStmt::Attempt(attempt) => {
-                walk_param_kinds(&attempt.body, env, hints, functions, structs, changed);
-                walk_param_kinds(&attempt.handler, env, hints, functions, structs, changed);
+                walk_param_kinds(
+                    &attempt.body,
+                    env,
+                    hints,
+                    functions,
+                    structs,
+                    anon_map,
+                    changed,
+                );
+                walk_param_kinds(
+                    &attempt.handler,
+                    env,
+                    hints,
+                    functions,
+                    structs,
+                    anon_map,
+                    changed,
+                );
             }
             HirStmt::Match(m) => {
                 for arm in &m.when_arms {
-                    walk_param_kinds(&arm.body, env, hints, functions, structs, changed);
+                    walk_param_kinds(&arm.body, env, hints, functions, structs, anon_map, changed);
                 }
                 if let Some(body) = &m.else_arm {
-                    walk_param_kinds(body, env, hints, functions, structs, changed);
+                    walk_param_kinds(body, env, hints, functions, structs, anon_map, changed);
                 }
             }
             HirStmt::AwaitDo(body, _) => {
-                walk_param_kinds(body, env, hints, functions, structs, changed);
+                walk_param_kinds(body, env, hints, functions, structs, anon_map, changed);
             }
             HirStmt::FnDecl(decl) => {
                 // A nested `fn` sees its own parameters, but it can still call a
                 // declared function, so its body is walked with the enclosing env.
-                walk_param_kinds(&decl.body, env, hints, functions, structs, changed);
+                walk_param_kinds(
+                    &decl.body, env, hints, functions, structs, anon_map, changed,
+                );
             }
             _ => {}
         }
@@ -197,12 +236,14 @@ pub(super) fn walk_param_kinds(
 }
 
 /// Walks one expression, recording argument kinds for declared-function calls.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn walk_param_kinds_expr(
     expr: &HirExpr,
     env: &HashMap<String, LocalKind>,
     hints: &mut HashMap<String, Vec<Option<LocalKind>>>,
     functions: &FunctionTable,
     structs: &HashMap<String, StructLayout>,
+    anon_map: &HashMap<SourceSpan, String>,
     changed: &mut bool,
 ) {
     match expr {
@@ -219,7 +260,7 @@ pub(super) fn walk_param_kinds_expr(
                     if index >= row.len() || row[index].is_some() {
                         continue;
                     }
-                    let observed = kind_with_env(&arg.value, env, functions, structs);
+                    let observed = kind_with_env(&arg.value, env, functions, structs, anon_map);
                     if !matches!(observed, LocalKind::Unknown) {
                         row[index] = Some(observed);
                         *changed = true;
@@ -228,12 +269,14 @@ pub(super) fn walk_param_kinds_expr(
                 hints.insert(name.clone(), row);
             }
             for arg in args {
-                walk_param_kinds_expr(&arg.value, env, hints, functions, structs, changed);
+                walk_param_kinds_expr(
+                    &arg.value, env, hints, functions, structs, anon_map, changed,
+                );
             }
         }
         HirExpr::Binary(_, left, right, _) => {
-            walk_param_kinds_expr(left, env, hints, functions, structs, changed);
-            walk_param_kinds_expr(right, env, hints, functions, structs, changed);
+            walk_param_kinds_expr(left, env, hints, functions, structs, anon_map, changed);
+            walk_param_kinds_expr(right, env, hints, functions, structs, anon_map, changed);
         }
         HirExpr::Unary(_, inner, _)
         | HirExpr::Dot(inner, _, _)
@@ -241,36 +284,36 @@ pub(super) fn walk_param_kinds_expr(
         | HirExpr::Await(inner, _)
         | HirExpr::Try(inner, _)
         | HirExpr::With(inner, _, _) => {
-            walk_param_kinds_expr(inner, env, hints, functions, structs, changed);
+            walk_param_kinds_expr(inner, env, hints, functions, structs, anon_map, changed);
         }
         HirExpr::Index(target, index, _) => {
-            walk_param_kinds_expr(target, env, hints, functions, structs, changed);
-            walk_param_kinds_expr(index, env, hints, functions, structs, changed);
+            walk_param_kinds_expr(target, env, hints, functions, structs, anon_map, changed);
+            walk_param_kinds_expr(index, env, hints, functions, structs, anon_map, changed);
         }
         HirExpr::List(items, _) => {
             for item in items {
-                walk_param_kinds_expr(item, env, hints, functions, structs, changed);
+                walk_param_kinds_expr(item, env, hints, functions, structs, anon_map, changed);
             }
         }
         HirExpr::Dict(entries, _) => {
             for (key, value) in entries {
-                walk_param_kinds_expr(key, env, hints, functions, structs, changed);
-                walk_param_kinds_expr(value, env, hints, functions, structs, changed);
+                walk_param_kinds_expr(key, env, hints, functions, structs, anon_map, changed);
+                walk_param_kinds_expr(value, env, hints, functions, structs, anon_map, changed);
             }
         }
         HirExpr::Construct(_, fields, _) => {
             for (_, value) in fields {
-                walk_param_kinds_expr(value, env, hints, functions, structs, changed);
+                walk_param_kinds_expr(value, env, hints, functions, structs, anon_map, changed);
             }
         }
         HirExpr::If(cond, then_expr, else_expr, _) => {
-            walk_param_kinds_expr(cond, env, hints, functions, structs, changed);
-            walk_param_kinds_expr(then_expr, env, hints, functions, structs, changed);
-            walk_param_kinds_expr(else_expr, env, hints, functions, structs, changed);
+            walk_param_kinds_expr(cond, env, hints, functions, structs, anon_map, changed);
+            walk_param_kinds_expr(then_expr, env, hints, functions, structs, anon_map, changed);
+            walk_param_kinds_expr(else_expr, env, hints, functions, structs, anon_map, changed);
         }
         HirExpr::OrElse(left, right, _) => {
-            walk_param_kinds_expr(left, env, hints, functions, structs, changed);
-            walk_param_kinds_expr(right, env, hints, functions, structs, changed);
+            walk_param_kinds_expr(left, env, hints, functions, structs, anon_map, changed);
+            walk_param_kinds_expr(right, env, hints, functions, structs, anon_map, changed);
         }
         HirExpr::Fn(_) | HirExpr::Literal(..) | HirExpr::Identifier(..) => {}
     }
@@ -513,7 +556,7 @@ pub(super) fn infer_expr_kind(
             | BinaryOp::Or,
             ..,
         ) => LocalKind::Bool,
-        HirExpr::Call(callee, _, _) => {
+        HirExpr::Call(callee, args, _) => {
             if let HirExpr::Identifier(name, _) = &**callee {
                 if name == "String"
                     && !locals.contains_key(name)
@@ -529,6 +572,14 @@ pub(super) fn infer_expr_kind(
                 }
             }
             if let HirExpr::Dot(receiver, method_name, _) = &**callee {
+                // `group.wait()` joins the group's tasks in spawn order, so it answers
+                // the same list the group's members return.
+                if method_name == "wait"
+                    && let LocalKind::List(element) =
+                        infer_expr_kind(receiver, locals, functions, table_indices, anon_map)
+                {
+                    return LocalKind::List(element);
+                }
                 // A method on a struct has a declared or inferred result kind, which is
                 // what makes `p.alive()` render as `true` instead of an address. The
                 // receiver resolves either to the instance or to the type name itself
@@ -672,10 +723,22 @@ pub(super) fn infer_expr_kind(
                     && !locals.contains_key(rec_name)
                     && functions.builtin_is_unshadowed(rec_name)
                 {
+                    // `task.all`/`task.race` answer what the spawned bodies return.
+                    // The tasks come from a list literal of `task.spawn(f, [..])`, so
+                    // the body's declared return kind is visible at the call site;
+                    // without it the values print as the pointers they are stored as.
+                    if matches!(method_name.as_str(), "all" | "race") {
+                        let element =
+                            spawned_result_kind(args.first().map(|a| &a.value), functions);
+                        return match method_name.as_str() {
+                            "all" => LocalKind::List(Box::new(element)),
+                            _ => element,
+                        };
+                    }
                     return match method_name.as_str() {
                         "spawn" => LocalKind::Task,
-                        // `task.all`/`task.race` answer the list of completed values.
-                        "all" | "race" => LocalKind::List(Box::new(LocalKind::Unknown)),
+                        // A group is the list of the tasks spawned on it.
+                        "group" => LocalKind::List(Box::new(LocalKind::Task)),
                         _ => LocalKind::Unknown,
                     };
                 }
@@ -693,6 +756,19 @@ pub(super) fn infer_expr_kind(
                         _ => LocalKind::Unknown,
                     };
                 }
+            }
+            // A parameter typed as a function (`fn apply(f) { f(x) }`) names its
+            // result through the signature it was given at the call site, which is
+            // how a `do { ... }` block's text survives.
+            if let HirExpr::Identifier(name, _) = &**callee
+                && let Some((_, _, LocalKind::Fn(t_idx))) = locals.get(name)
+                && let Some(kind) = functions
+                    .iter()
+                    .filter(|(_, (_, type_idx, _))| type_idx == t_idx)
+                    .filter_map(|(fname, _)| functions.return_kinds.get(fname))
+                    .find(|kind| !matches!(kind, LocalKind::Unknown))
+            {
+                return kind.clone();
             }
             if let HirExpr::Identifier(name, _) = &**callee
                 && !locals.contains_key(name)
@@ -914,16 +990,29 @@ pub(super) fn infer_expr_type(
                 Ok(field_info.map(|(_, ty)| ty).unwrap_or(WasmType::I64))
             }
         }
-        HirExpr::Call(callee, _, _) => {
+        HirExpr::Call(callee, args, _) => {
+            // A group is the list of tasks spawned on it: `spawn` keeps its handle
+            // list, `wait` builds a fresh list of the results.
+            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+                && matches!(method_name.as_str(), "spawn" | "wait")
+                && let HirExpr::Identifier(rec_name, _) = &**receiver
+                && matches!(
+                    locals.get(rec_name),
+                    Some((_, _, LocalKind::List(_))) | Some((_, _, LocalKind::Task))
+                )
+            {
+                return Ok(WasmType::I32);
+            }
             if let HirExpr::Dot(receiver, method_name, _) = &**callee
                 && let HirExpr::Identifier(rec_name, _) = &**receiver
                 && rec_name == "task"
             {
                 match method_name.as_str() {
-                    "spawn" => return Ok(WasmType::I32),
-                    "sleep" | "cancel" | "race" | "all" => return Ok(WasmType::I64),
+                    "spawn" | "group" | "all" => return Ok(WasmType::I32),
+                    "sleep" | "cancel" | "race" | "timeout" => return Ok(WasmType::I64),
                     _ => {}
                 }
+                let _ = args;
                 if method_name == "add" || method_name == "has" {
                     return Ok(if method_name == "has" {
                         WasmType::I32
@@ -971,11 +1060,57 @@ pub(super) fn infer_expr_type(
 }
 
 /// Infers an expression kind against a kind-only environment.
+/// The result kind of the async bodies named by a `[task.spawn(f, [..]), ..]` list.
+///
+/// A join answers what its members returned, and each member names an async
+/// function, so `return_kinds` already holds the answer. Members whose kind is
+/// still unknown, or that disagree, leave the element kind unknown.
+fn spawned_result_kind(tasks: Option<&HirExpr>, functions: &FunctionTable) -> LocalKind {
+    let Some(HirExpr::List(items, _)) = tasks else {
+        return LocalKind::Unknown;
+    };
+    let mut found: Option<LocalKind> = None;
+    for item in items {
+        let HirExpr::Call(callee, _, _) = item else {
+            return LocalKind::Unknown;
+        };
+        let HirExpr::Dot(receiver, member, _) = &**callee else {
+            return LocalKind::Unknown;
+        };
+        if !matches!(&**receiver, HirExpr::Identifier(module, _) if module == "task")
+            || member != "spawn"
+        {
+            return LocalKind::Unknown;
+        }
+        let kind = match item {
+            HirExpr::Call(callee, args, _) => match (&**callee, args.first().map(|a| &a.value)) {
+                (HirExpr::Dot(_, _, _), Some(HirExpr::Identifier(name, _))) => functions
+                    .return_kinds
+                    .get(&format!("__async_body_{name}"))
+                    .cloned()
+                    .unwrap_or(LocalKind::Unknown),
+                _ => return LocalKind::Unknown,
+            },
+            _ => LocalKind::Unknown,
+        };
+        if matches!(kind, LocalKind::Unknown) {
+            return LocalKind::Unknown;
+        }
+        match &found {
+            Some(existing) if *existing != kind => return LocalKind::Unknown,
+            Some(_) => {}
+            None => found = Some(kind),
+        }
+    }
+    found.unwrap_or(LocalKind::Unknown)
+}
+
 pub(super) fn kind_with_env(
     expr: &HirExpr,
     env: &HashMap<String, LocalKind>,
     functions: &FunctionTable,
     structs: &HashMap<String, StructLayout>,
+    anon_map: &HashMap<SourceSpan, String>,
 ) -> LocalKind {
     let mapped: HashMap<String, (u32, WasmType, LocalKind)> = env
         .iter()
@@ -997,7 +1132,7 @@ pub(super) fn kind_with_env(
         })
         .collect();
     let _ = structs;
-    infer_expr_kind(expr, &mapped, functions, &HashMap::new(), &HashMap::new())
+    infer_expr_kind(expr, &mapped, functions, &HashMap::new(), anon_map)
 }
 
 /// Collects all anonymous functions and closures from the program.
@@ -1503,138 +1638,175 @@ pub(super) fn scan_expr_for_constructs(
     }
 }
 
-/// Scans the program to determine if any I/O printing calls (`print`, `println`, `io.print`, `io.println`) are present.
-pub(super) fn scan_program_for_io(program: &HirProgram) -> bool {
+/// Walks every expression the program can execute, testing `predicate` at each node.
+fn scan_program_with(program: &HirProgram, predicate: &dyn Fn(&HirExpr) -> bool) -> bool {
     for item in &program.items {
-        let has_io = match item {
-            HirItem::Fn(func) => scan_stmts_for_io(&func.body),
+        let found = match item {
+            HirItem::Fn(func) => scan_stmts_with(&func.body, predicate),
             HirItem::Impl(impl_block) => {
                 impl_block
                     .init
                     .as_ref()
-                    .is_some_and(|f| scan_stmts_for_io(&f.body))
+                    .is_some_and(|f| scan_stmts_with(&f.body, predicate))
                     || impl_block
                         .invariant
                         .as_ref()
-                        .is_some_and(|f| scan_stmts_for_io(&f.body))
+                        .is_some_and(|f| scan_stmts_with(&f.body, predicate))
                     || impl_block
                         .methods
                         .iter()
-                        .any(|m| scan_stmts_for_io(&m.body))
+                        .any(|m| scan_stmts_with(&m.body, predicate))
             }
             _ => false,
         };
-        if has_io {
+        if found {
             return true;
         }
     }
-    scan_stmts_for_io(&program.statements)
+    scan_stmts_with(&program.statements, predicate)
 }
 
-pub(super) fn scan_stmts_for_io(stmts: &[HirStmt]) -> bool {
+fn scan_stmts_with(stmts: &[HirStmt], predicate: &dyn Fn(&HirExpr) -> bool) -> bool {
     for stmt in stmts {
         match stmt {
             HirStmt::Let(_, expr, _) | HirStmt::Var(_, expr, _) | HirStmt::Expr(expr) => {
-                if scan_expr_for_io(expr) {
+                if scan_expr_with(expr, predicate) {
                     return true;
                 }
             }
             HirStmt::Assign(target, expr, _) | HirStmt::CompoundAssign(_, target, expr, _) => {
-                if scan_expr_for_io(target) || scan_expr_for_io(expr) {
+                if scan_expr_with(target, predicate) || scan_expr_with(expr, predicate) {
                     return true;
                 }
             }
-            HirStmt::Return(Some(expr), _) if scan_expr_for_io(expr) => return true,
-            HirStmt::Fail(expr, _) if scan_expr_for_io(expr) => return true,
-            HirStmt::Attempt(a) if scan_stmts_for_io(&a.body) || scan_stmts_for_io(&a.handler) => {
+            HirStmt::Return(Some(expr), _) if scan_expr_with(expr, predicate) => return true,
+            HirStmt::Fail(expr, _) if scan_expr_with(expr, predicate) => return true,
+            HirStmt::Attempt(a)
+                if scan_stmts_with(&a.body, predicate)
+                    || scan_stmts_with(&a.handler, predicate) =>
+            {
                 return true;
             }
             HirStmt::If(s) => {
-                if scan_expr_for_io(&s.condition)
-                    || scan_stmts_for_io(&s.then_branch)
+                if scan_expr_with(&s.condition, predicate)
+                    || scan_stmts_with(&s.then_branch, predicate)
                     || s.elif_branches
                         .iter()
-                        .any(|(c, b)| scan_expr_for_io(c) || scan_stmts_for_io(b))
-                    || s.else_branch.as_ref().is_some_and(|b| scan_stmts_for_io(b))
+                        .any(|(c, b)| scan_expr_with(c, predicate) || scan_stmts_with(b, predicate))
+                    || s.else_branch
+                        .as_ref()
+                        .is_some_and(|b| scan_stmts_with(b, predicate))
                 {
                     return true;
                 }
             }
             HirStmt::Match(m) => {
-                if scan_expr_for_io(&m.target)
+                if scan_expr_with(&m.target, predicate)
                     || m.when_arms.iter().any(|arm| {
-                        arm.guard.as_ref().is_some_and(scan_expr_for_io)
-                            || scan_stmts_for_io(&arm.body)
+                        arm.guard
+                            .as_ref()
+                            .is_some_and(|g| scan_expr_with(g, predicate))
+                            || scan_stmts_with(&arm.body, predicate)
                     })
-                    || m.else_arm.as_ref().is_some_and(|b| scan_stmts_for_io(b))
+                    || m.else_arm
+                        .as_ref()
+                        .is_some_and(|b| scan_stmts_with(b, predicate))
                 {
                     return true;
                 }
             }
-            HirStmt::While(cond, body, _) if scan_expr_for_io(cond) || scan_stmts_for_io(body) => {
+            HirStmt::While(cond, body, _)
+                if scan_expr_with(cond, predicate) || scan_stmts_with(body, predicate) =>
+            {
                 return true;
             }
-            HirStmt::Loop(body, _) | HirStmt::AwaitDo(body, _) if scan_stmts_for_io(body) => {
+            HirStmt::Loop(body, _) | HirStmt::AwaitDo(body, _)
+                if scan_stmts_with(body, predicate) =>
+            {
                 return true;
             }
             HirStmt::Repeat(count, _, body, _)
-                if scan_expr_for_io(count) || scan_stmts_for_io(body) =>
+                if scan_expr_with(count, predicate) || scan_stmts_with(body, predicate) =>
             {
                 return true;
             }
             HirStmt::Each(_, iterable, body, _)
-                if scan_expr_for_io(iterable) || scan_stmts_for_io(body) =>
+                if scan_expr_with(iterable, predicate) || scan_stmts_with(body, predicate) =>
             {
                 return true;
             }
-            HirStmt::FnDecl(f) if scan_stmts_for_io(&f.body) => return true,
+            HirStmt::FnDecl(f) if scan_stmts_with(&f.body, predicate) => return true,
             _ => {}
         }
     }
     false
 }
 
-pub(super) fn scan_expr_for_io(expr: &HirExpr) -> bool {
+fn scan_expr_with(expr: &HirExpr, predicate: &dyn Fn(&HirExpr) -> bool) -> bool {
+    if predicate(expr) {
+        return true;
+    }
     match expr {
         HirExpr::Call(callee, args, _) => {
-            match &**callee {
-                HirExpr::Identifier(name, _) if name == "print" || name == "println" => {
-                    return true;
-                }
-                HirExpr::Dot(base, member, _) if member == "print" || member == "println" => {
-                    if let HirExpr::Identifier(base_name, _) = &**base
-                        && base_name == "io"
-                    {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-            if scan_expr_for_io(callee) {
-                return true;
-            }
-            for arg in args {
-                if scan_expr_for_io(&arg.value) {
-                    return true;
-                }
-            }
-            false
+            scan_expr_with(callee, predicate)
+                || args.iter().any(|arg| scan_expr_with(&arg.value, predicate))
         }
-        HirExpr::Unary(_, inner, _) | HirExpr::Await(inner, _) => scan_expr_for_io(inner),
-        HirExpr::Binary(_, left, right, _) => scan_expr_for_io(left) || scan_expr_for_io(right),
+        HirExpr::Unary(_, inner, _) | HirExpr::Await(inner, _) => scan_expr_with(inner, predicate),
+        HirExpr::Binary(_, left, right, _) => {
+            scan_expr_with(left, predicate) || scan_expr_with(right, predicate)
+        }
         HirExpr::If(cond, then_e, else_e, _) => {
-            scan_expr_for_io(cond) || scan_expr_for_io(then_e) || scan_expr_for_io(else_e)
+            scan_expr_with(cond, predicate)
+                || scan_expr_with(then_e, predicate)
+                || scan_expr_with(else_e, predicate)
         }
-        HirExpr::Construct(_, fields, _) => {
-            fields.iter().any(|(_, f_expr)| scan_expr_for_io(f_expr))
-        }
+        HirExpr::Construct(_, fields, _) => fields
+            .iter()
+            .any(|(_, f_expr)| scan_expr_with(f_expr, predicate)),
         HirExpr::Dot(receiver, _, _) | HirExpr::QuestionDot(receiver, _, _) => {
-            scan_expr_for_io(receiver)
+            scan_expr_with(receiver, predicate)
         }
-        HirExpr::List(items, _) => items.iter().any(scan_expr_for_io),
-        HirExpr::Index(target, index, _) => scan_expr_for_io(target) || scan_expr_for_io(index),
+        HirExpr::List(items, _) => items.iter().any(|item| scan_expr_with(item, predicate)),
+        HirExpr::Index(target, index, _) => {
+            scan_expr_with(target, predicate) || scan_expr_with(index, predicate)
+        }
         _ => false,
     }
+}
+
+fn is_io_expr(expr: &HirExpr) -> bool {
+    let HirExpr::Call(callee, _, _) = expr else {
+        return false;
+    };
+    match &**callee {
+        HirExpr::Identifier(name, _) => name == "print" || name == "println",
+        HirExpr::Dot(base, member, _) => {
+            matches!(&**base, HirExpr::Identifier(name, _) if name == "io")
+                && (member == "print" || member == "println")
+        }
+        _ => false,
+    }
+}
+
+fn is_clock_expr(expr: &HirExpr) -> bool {
+    let HirExpr::Call(callee, _, _) = expr else {
+        return false;
+    };
+    let HirExpr::Dot(base, member, _) = &**callee else {
+        return false;
+    };
+    matches!(&**base, HirExpr::Identifier(name, _) if name == "time")
+        && matches!(member.as_str(), "now" | "monotonic")
+}
+
+/// Scans the program to determine if any I/O printing calls (`print`, `println`, `io.print`, `io.println`) are present.
+pub(super) fn scan_program_for_io(program: &HirProgram) -> bool {
+    scan_program_with(program, &is_io_expr)
+}
+
+/// Scans the program for host-clock reads (`time.now`, `time.monotonic`).
+pub(super) fn scan_program_for_clock(program: &HirProgram) -> bool {
+    scan_program_with(program, &is_clock_expr)
 }
 
 /// Builds the linear memory bump allocator function `__aipo_alloc(size: i32) -> i32`.
@@ -1675,6 +1847,27 @@ pub(super) fn build_async_wrapper_function(
 
     // call __aipo_task_create
     func.instruction(&Instruction::Call(task_create_func_idx));
+    func.instruction(&Instruction::End);
+    func
+}
+
+/// Wraps an async body whose parameters are not all `i64` in the fixed
+/// `(i64, ...) -> i64` payload signature `__aipo_task_drive` calls.
+pub(super) fn build_async_thunk_function(body_idx: u32, param_types: &[WasmType]) -> Function {
+    let mut func = Function::new([]);
+    for (index, ty) in param_types.iter().enumerate() {
+        func.instruction(&Instruction::LocalGet(index as u32));
+        match ty {
+            WasmType::I32 => {
+                func.instruction(&Instruction::I32WrapI64);
+            }
+            WasmType::F64 => {
+                func.instruction(&Instruction::F64ReinterpretI64);
+            }
+            WasmType::I64 => {}
+        }
+    }
+    func.instruction(&Instruction::Call(body_idx));
     func.instruction(&Instruction::End);
     func
 }
@@ -1725,6 +1918,8 @@ pub(super) fn collect_program_strings(
     add_static_string("false", static_strings, data_segments, next_offset);
     // `none` prints as its own word wherever a value of unknown type is rendered.
     add_static_string("none", static_strings, data_segments, next_offset);
+    // `task.timeout` raises `Failure("timeout")` when the deadline passes.
+    add_static_string("timeout", static_strings, data_segments, next_offset);
     // Collection rendering punctuation, shared by every shape that prints them.
     for punctuation in ["[", "]", ", ", "{", "}", ": "] {
         add_static_string(punctuation, static_strings, data_segments, next_offset);

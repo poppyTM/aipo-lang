@@ -63,6 +63,15 @@ pub(super) enum LocalKind {
     /// A type test cannot answer statically for this one, so `is T` narrows the
     /// static part and the runtime `none` sentinel decides the rest.
     Nullable(Box<LocalKind>),
+    /// A variable a closure captures: the frame's slot holds the address of an
+    /// eight-byte cell, and the inner kind is the value stored there. The
+    /// `WasmType` is the representation of that value, which is what a load and
+    /// a store need.
+    ///
+    /// A capture is shared, not copied: `fn bump` and `fn describe` in the same
+    /// frame must observe the same `count`, and every iteration of a loop that
+    /// creates a closure must own its own cell.
+    Cell(WasmType, Box<LocalKind>),
 }
 
 /// Function symbols and module bindings relevant to static semantic proofs.
@@ -118,6 +127,16 @@ pub(super) struct FunctionTable {
     /// apart. Without this, `fn size(xs) { return len(xs) }` lowered `len` through
     /// the String path and printed a byte count.
     pub(super) param_kinds: HashMap<String, Vec<Option<LocalKind>>>,
+    /// Captured cells of each closure body, in environment-slot order.
+    ///
+    /// A closure body is emitted as its own frame, so the names it does not
+    /// declare have to arrive through the environment the creation site built.
+    pub(super) captures: HashMap<String, Vec<(String, WasmType, LocalKind)>>,
+    /// Frame locals a nested closure captures, i.e. the ones that live in a cell.
+    pub(super) boxed: HashMap<String, HashSet<String>>,
+    /// The source binding a nested `fn` body calls itself through, so recursion
+    /// inside the closure reads the record the creation site stored.
+    pub(super) self_binding: HashMap<String, String>,
 }
 
 impl FunctionTable {
@@ -212,6 +231,9 @@ impl FunctionTable {
                 })
                 .collect(),
             param_kinds: HashMap::new(),
+            captures: HashMap::new(),
+            boxed: HashMap::new(),
+            self_binding: HashMap::new(),
             defaults: program
                 .items
                 .iter()
@@ -635,6 +657,14 @@ pub struct HostIoHelpers {
     pub println_idx: u32,
 }
 
+/// Function indices of the host clock imports (`aipo_host.now_seconds`,
+/// `aipo_host.monotonic_seconds`).
+#[derive(Debug, Clone, Copy)]
+struct HostClockHelpers {
+    now_idx: u32,
+    monotonic_idx: u32,
+}
+
 /// Helper containing global indices used by the hybrid `Failure` model.
 ///
 /// A `Failure` never changes the static type of an expression: functions keep
@@ -655,6 +685,7 @@ struct AsyncHelpers {
     task_create_idx: u32,
     await_idx: u32,
     host_io: Option<HostIoHelpers>,
+    host_clock: Option<HostClockHelpers>,
     /// Failure status/message globals implementing the hybrid failure model.
     fail_globals: FailureGlobals,
     /// Result type of the function currently being compiled.
@@ -673,6 +704,12 @@ struct AsyncHelpers {
     suppress_boundary: bool,
     /// Set while compiling `Type.init`, whose writes are part of construction.
     constructing_type: bool,
+    /// The global a closure environment pointer travels in.
+    ///
+    /// A closure body is a separate frame, so the cells it reads come from the
+    /// creation site. The pointer rides a module global saved and restored around
+    /// each indirect call.
+    env_global: u32,
 }
 
 /// Globals of the provisional-mutation journal.
@@ -1066,7 +1103,25 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
             _ => {}
         }
     }
-    func_decls.extend(anon_decls);
+    // An anonymous `async fn` needs the same call protocol as a named one: the
+    // value a binding holds must spawn a task, not run the body inline.
+    func_decls.extend(anon_decls.into_iter().map(|decl| {
+        if decl.is_async {
+            let inner_body_name = format!("__async_body_{}", decl.name);
+            async_wrappers.push((
+                decl.name.clone(),
+                inner_body_name.clone(),
+                decl.params.clone(),
+            ));
+            HirFunctionDecl {
+                name: inner_body_name,
+                is_async: false,
+                ..decl
+            }
+        } else {
+            decl
+        }
+    }));
 
     // Pass 0.5: Linear Memory and Static String Pool
     emitter.enable_memory(1, None);
@@ -1190,6 +1245,20 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         message_idx: failure_msg_idx,
     };
 
+    // Global 4: Closure environment pointer (`__aipo_env`).
+    //
+    // A closure value carries its environment, and the body reads it from here:
+    // every `call_indirect` saves the caller's pointer, installs the callee's, and
+    // restores it afterwards, so one global serves arbitrarily nested closures.
+    let env_global = emitter.add_global(
+        GlobalType {
+            val_type: ValType::I32,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i32_const(0),
+    );
+
     // Optional Host I/O Imports (Milestone 6 / ADP-013)
     let has_io = scan_program_for_io(program);
     let host_io = if has_io {
@@ -1218,6 +1287,18 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
     } else {
         None
     };
+
+    // Host clock imports. Only a program that reads the clock imports them, so a
+    // module with neither I/O nor time still instantiates against an empty linker.
+    let host_clock = scan_program_for_clock(program).then(|| {
+        let clock_ty = emitter.add_type(WasmFnType::new(vec![], vec![WasmType::F64]));
+        let now_idx = emitter.add_import_func("aipo_host", "now_seconds", clock_ty);
+        let monotonic_idx = emitter.add_import_func("aipo_host", "monotonic_seconds", clock_ty);
+        HostClockHelpers {
+            now_idx,
+            monotonic_idx,
+        }
+    });
 
     // Function 0: Built-in Allocator `__aipo_alloc(size: i32) -> i32`
     let alloc_fn_type = WasmFnType::new(vec![WasmType::I32], vec![WasmType::I32]);
@@ -1248,7 +1329,7 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
     }
 
     // Callback signature for predicates that return Bool.
-    let callback_bool_type_idx =
+    let _callback_bool_type_idx =
         emitter.add_type(WasmFnType::new(vec![WasmType::I64], vec![WasmType::I32]));
 
     // Built-in Async Runtime Functions (Milestone 5 / ADP-013)
@@ -1619,6 +1700,7 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         list_get_func_idx,
         list_set_func_idx,
         indirect_sigs[&1],
+        env_global,
     );
     let list_transform_func_idx = emitter.add_function(list_transform_type_idx, list_transform_fn);
     emitter.export_function("__aipo_list_transform", list_transform_func_idx);
@@ -1640,7 +1722,8 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         list_len_func_idx,
         list_get_func_idx,
         list_add_func_idx,
-        callback_bool_type_idx,
+        indirect_sigs[&1],
+        env_global,
     );
     let list_filter_func_idx = emitter.add_function(list_filter_type_idx, list_filter_fn);
     emitter.export_function("__aipo_list_filter", list_filter_func_idx);
@@ -1668,7 +1751,7 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
     let list_sort_by_fn_type =
         WasmFnType::new(vec![WasmType::I32, WasmType::I32], vec![WasmType::I32]);
     let list_sort_by_type_idx = emitter.add_type(list_sort_by_fn_type.clone());
-    let list_sort_by_fn = build_list_sort_by_function(indirect_sigs[&1]);
+    let list_sort_by_fn = build_list_sort_by_function(indirect_sigs[&1], env_global);
     let list_sort_by_func_idx = emitter.add_function(list_sort_by_type_idx, list_sort_by_fn);
     emitter.export_function("__aipo_list_sort_by", list_sort_by_func_idx);
     functions.insert(
@@ -2234,6 +2317,7 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         task_create_idx: task_create_func_idx,
         await_idx: await_func_idx,
         host_io,
+        host_clock,
         fail_globals: failure_globals,
         function_return: None,
         journal: JournalGlobals {
@@ -2250,6 +2334,7 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         },
         suppress_boundary: false,
         constructing_type: false,
+        env_global,
     };
 
     // Defaults are applied here, at the call site: the callee's own runtime
@@ -2302,6 +2387,33 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         next_func_idx += 1;
         functions.insert(func.name.clone(), (func_idx, type_idx, fn_type));
         functions.return_kinds.insert(func.name.clone(), kind);
+    }
+
+    // `__aipo_task_drive` calls a task body through the fixed `(i64, i64) -> i64`
+    // signatures and carries every argument widened. A body whose parameter is a
+    // pointer (`self`, a struct, `Bool`) or an `f64` would therefore trap on the
+    // indirect call: it needs a thunk that narrows the payload back to the declared
+    // representation before calling the body.
+    let mut async_thunks: Vec<(String, u32, u32, u32, Vec<WasmType>)> = Vec::new();
+    for (_, inner_body_name, _) in &async_wrappers {
+        let Some((body_idx, _, fn_sig)) = functions.get(inner_body_name).cloned() else {
+            continue;
+        };
+        if fn_sig.params.iter().all(|ty| *ty == WasmType::I64) {
+            continue;
+        }
+        let Some(&type_idx) = indirect_sigs.get(&fn_sig.params.len()) else {
+            continue;
+        };
+        let thunk_idx = next_func_idx;
+        next_func_idx += 1;
+        async_thunks.push((
+            inner_body_name.clone(),
+            type_idx,
+            thunk_idx,
+            body_idx,
+            fn_sig.params.clone(),
+        ));
     }
 
     // Module bindings become Wasm globals before any body compiles, so a function
@@ -2526,6 +2638,47 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         }
     }
 
+    // A top-level `let group = task.group()` is a module binding, not a frame local,
+    // so the refinement a function-local group gets in `pre_scan_stmts` has to be
+    // applied to the published global kind here.
+    for statement in &program.statements {
+        let HirStmt::Expr(HirExpr::Call(callee, call_args, _)) = statement else {
+            continue;
+        };
+        let HirExpr::Dot(receiver, method, _) = &**callee else {
+            continue;
+        };
+        let HirExpr::Identifier(group_name, _) = &**receiver else {
+            continue;
+        };
+        if method != "spawn" {
+            continue;
+        }
+        let Some(HirExpr::Identifier(spawned, _)) = call_args.first().map(|arg| &arg.value) else {
+            continue;
+        };
+        let Some(kind) = functions
+            .return_kinds
+            .get(&format!("__async_body_{spawned}"))
+            .cloned()
+        else {
+            continue;
+        };
+        let Some(LocalKind::List(element)) = module_env.get(group_name) else {
+            continue;
+        };
+        if !matches!(**element, LocalKind::Unknown | LocalKind::Task) {
+            continue;
+        }
+        let refined = LocalKind::List(Box::new(kind));
+        module_env.insert(group_name.clone(), refined.clone());
+        if let Some((global_idx, ty, _)) = functions.module_globals.get(group_name).cloned() {
+            functions
+                .module_globals
+                .insert(group_name.clone(), (global_idx, ty, refined));
+        }
+    }
+
     // A parameter's semantic kind is declared, or else learned from the calls that
     // reach it. Declared kinds seed the table so the learning pass knows how many
     // parameters each function has.
@@ -2555,7 +2708,7 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
             .param_kinds
             .insert(func.name.clone(), declared_kinds);
     }
-    let learned_kinds = collect_param_kinds(program, &func_decls, &functions, &structs);
+    let learned_kinds = collect_param_kinds(program, &func_decls, &functions, &structs, &anon_map);
     for (name, learned) in learned_kinds {
         let row = functions.param_kinds.entry(name).or_default();
         for (index, hint) in learned.into_iter().enumerate() {
@@ -2564,6 +2717,49 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
             }
         }
     }
+
+    // Every signature above was resolved before a parameter kind was known, so a
+    // result that flows from a function-typed parameter (`fn with_prefix(p, block)
+    // { block() + p }`) came out as `i64`. Re-resolve with the learned kinds; two
+    // passes let a result that depends on another such result settle.
+    for _ in 0..2 {
+        for func in &func_decls {
+            let ret = if func.name.starts_with("__async_body_") {
+                Some(WasmType::I64)
+            } else {
+                resolve_return_type(
+                    &func.name,
+                    &func.return_type,
+                    &func.params,
+                    &func.body,
+                    &functions,
+                    &structs,
+                )
+            };
+            let kind = resolve_return_kind(
+                &func.return_type,
+                &func.params,
+                &func.body,
+                &func.name,
+                &functions,
+                &structs,
+            );
+            let Some((func_idx, _, old_sig)) = functions.get(&func.name).cloned() else {
+                continue;
+            };
+            functions.return_kinds.insert(func.name.clone(), kind);
+            if old_sig.results.first().copied() == ret {
+                continue;
+            }
+            let new_sig = WasmFnType::new(old_sig.params.clone(), ret.into_iter().collect());
+            let type_idx = emitter.add_type(new_sig.clone());
+            functions.insert(func.name.clone(), (func_idx, type_idx, new_sig));
+        }
+    }
+
+    // Every closure body is compiled as its own frame, so which of its free names
+    // come from the enclosing frame has to be decided before any body is emitted.
+    collect_frame_captures(program, &func_decls, &mut functions, &structs, &anon_map)?;
 
     // Register async wrapper function signatures (returning task_ptr: i32)
     let mut async_wrapper_infos = Vec::new();
@@ -2577,16 +2773,95 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         async_wrapper_infos.push((name.clone(), inner_body_name.clone(), params_wasm, type_idx));
     }
 
+    // An anonymous `async fn` was registered above in the module-binding pass, when
+    // its wrapper did not exist yet; without this the call site has no signature and
+    // falls back to the body's. Recover the kind now that every wrapper is known.
+    for statement in &program.statements {
+        let (name, expr) = match statement {
+            HirStmt::Let(name, expr, _) | HirStmt::Var(name, expr, _) => (name, expr),
+            _ => continue,
+        };
+        if !matches!(expr, HirExpr::Fn(_)) {
+            continue;
+        }
+        let Some((global_idx, ty, current)) = functions.module_globals.get(name).cloned() else {
+            continue;
+        };
+        if !matches!(current, LocalKind::Unknown) {
+            continue;
+        }
+        let kind = infer_expr_kind(
+            expr,
+            &HashMap::new(),
+            &functions,
+            &HashMap::new(),
+            &anon_map,
+        );
+        functions
+            .module_globals
+            .insert(name.clone(), (global_idx, ty, kind));
+    }
+
     // Pass 1.5: Setup Table 0 for indirect function calls (call_indirect)
     let mut table_indices: HashMap<String, u32> = HashMap::new();
-    let table_size = (func_decls.len() as u64).max(1);
+    let anon_wrapper_count = async_wrapper_infos
+        .iter()
+        .filter(|(name, _, _, _)| name.starts_with("__anon_fn_"))
+        .count();
+    let table_size = (func_decls.len() + anon_wrapper_count) as u64;
+    let table_size = table_size.max(1);
     emitter.enable_table(table_size, Some(table_size));
+    // Every table entry is wrapped in a `(i64, ...) -> i64` adapter. The table is
+    // shared by closures, list callbacks and task bodies, and a call site cannot
+    // know the callee's real representation, so the conversion lives in the entry
+    // rather than at each call.
+    let mut adapter_specs: Vec<(u32, u32, Vec<WasmType>, Option<WasmType>)> = Vec::new();
     if !func_decls.is_empty() {
         let mut func_indices = Vec::new();
         for (table_idx, func) in func_decls.iter().enumerate() {
-            let (func_idx, _, _) = functions[&func.name];
-            func_indices.push(func_idx);
+            // A driven async body with non-`i64` parameters exposes its thunk, not
+            // the body itself, under the name the wrapper and `task.spawn` resolve.
+            let func_idx = async_thunks
+                .iter()
+                .find(|(body, _, _, _, _)| body == &func.name)
+                .map_or(functions[&func.name].0, |(_, _, thunk, _, _)| *thunk);
+            let (_, _, sig) = &functions[&func.name];
+            // A driven async body reaches the table through its thunk, which already
+            // takes and returns the uniform types, so the body's own signature says
+            // nothing about what the entry actually expects.
+            let (entry_params, entry_result) = if func_idx == functions[&func.name].0 {
+                (sig.params.clone(), sig.results.first().copied())
+            } else {
+                (vec![WasmType::I64; sig.params.len()], Some(WasmType::I64))
+            };
+            let uniform = entry_params.iter().all(|ty| *ty == WasmType::I64)
+                && entry_result == Some(WasmType::I64);
+            func_indices.push(if uniform {
+                func_idx
+            } else {
+                let adapter_idx = next_func_idx;
+                next_func_idx += 1;
+                adapter_specs.push((adapter_idx, func_idx, entry_params, entry_result));
+                adapter_idx
+            });
             table_indices.insert(func.name.clone(), table_idx as u32);
+        }
+        // A binding holding an anonymous `async fn` calls through its spawn
+        // wrapper, so the table entry must be the wrapper, not the body.
+        for (name, _, _, _) in &async_wrapper_infos {
+            if name.starts_with("__anon_fn_") && !table_indices.contains_key(name) {
+                let (func_idx, _, sig) = &functions[name];
+                let adapter_idx = next_func_idx;
+                next_func_idx += 1;
+                adapter_specs.push((
+                    adapter_idx,
+                    *func_idx,
+                    sig.params.clone(),
+                    sig.results.first().copied(),
+                ));
+                table_indices.insert(name.clone(), func_indices.len() as u32);
+                func_indices.push(adapter_idx);
+            }
         }
         emitter.add_element_segment(0, 0, func_indices);
     }
@@ -2619,6 +2894,7 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
             &func.params,
             &fn_type.params,
             fn_type.results.first().copied(),
+            *type_idx,
             &func.body,
             &functions,
             &structs,
@@ -2633,6 +2909,13 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         emitter.export_function(&func.name, assigned_idx);
     }
 
+    // Emit the narrowing thunks in the order their indices were assigned.
+    for (body_name, type_idx, _, body_idx, param_types) in async_thunks {
+        let _ = body_name;
+        let thunk_fn = build_async_thunk_function(body_idx, &param_types);
+        emitter.add_function(type_idx, thunk_fn);
+    }
+
     // Compile async wrapper functions
     for (name, inner_body_name, param_types, type_idx) in async_wrapper_infos {
         let inner_table_idx = table_indices[&inner_body_name];
@@ -2645,6 +2928,13 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         emitter.export_function(&name, assigned_idx);
     }
 
+    // Emit the table adapters in the order their indices were reserved.
+    for (_, target, param_types, return_type) in adapter_specs {
+        let type_idx = indirect_sigs[&param_types.len()];
+        let adapter = build_uniform_adapter_function(target, &param_types, return_type);
+        emitter.add_function(type_idx, adapter);
+    }
+
     // Compile top-level entrypoint if present
     if let Some((_, type_idx, ret)) = top_level_info {
         let compiled_fn = compile_function_body(
@@ -2652,6 +2942,7 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
             &[],
             &[],
             ret,
+            type_idx,
             &program.statements,
             &functions,
             &structs,
@@ -2704,6 +2995,15 @@ fn resolve_return_type(
                 {
                     LocalKind::Struct(struct_target.unwrap().to_string())
                 }
+                // An unannotated parameter takes the kind the call sites pass, so a
+                // function-typed one can answer its own result kind.
+                LocalKind::Unknown => functions
+                    .param_kinds
+                    .get(func_name)
+                    .and_then(|row| row.get(i))
+                    .cloned()
+                    .flatten()
+                    .unwrap_or(LocalKind::Unknown),
                 other => other,
             };
             locals.insert(param.name.clone(), (i as u32, ty, kind));
@@ -2749,6 +3049,13 @@ fn resolve_return_kind(
             {
                 LocalKind::Struct(struct_target.unwrap().to_string())
             }
+            LocalKind::Unknown => functions
+                .param_kinds
+                .get(func_name)
+                .and_then(|row| row.get(i))
+                .cloned()
+                .flatten()
+                .unwrap_or(LocalKind::Unknown),
             other => other,
         };
         locals.insert(param.name.clone(), (i as u32, ty, kind));
@@ -3086,16 +3393,55 @@ fn pre_scan_stmts(
     table_indices: &HashMap<String, u32>,
     anon_map: &HashMap<SourceSpan, String>,
     repeat_id: &mut u32,
+    boxed: &HashSet<String>,
 ) -> Result<(), WasmCompileError> {
     for stmt in stmts {
         match stmt {
+            // `group.spawn(f, [..])` refines the group's element kind to what `f`
+            // returns, so the list `group.wait()` builds renders its values instead
+            // of the pointers they are stored as.
+            HirStmt::Expr(HirExpr::Call(callee, call_args, _))
+                if matches!(
+                    &**callee,
+                    HirExpr::Dot(receiver, method, _)
+                        if method == "spawn"
+                            && matches!(&**receiver, HirExpr::Identifier(_, _))
+                ) =>
+            {
+                if let HirExpr::Dot(receiver, _, _) = &**callee
+                    && let HirExpr::Identifier(group_name, _) = &**receiver
+                    && let Some((_, _, LocalKind::List(element))) = locals.get_mut(group_name)
+                    && let Some(kind) = call_args.first().and_then(|arg| match &arg.value {
+                        HirExpr::Identifier(spawned, _) => functions
+                            .return_kinds
+                            .get(&format!("__async_body_{spawned}"))
+                            .cloned(),
+                        _ => None,
+                    })
+                {
+                    // `Task` is the placeholder a freshly opened group carries; the
+                    // first spawn replaces it with what the members actually return.
+                    if matches!(**element, LocalKind::Unknown | LocalKind::Task) {
+                        **element = kind;
+                    } else if **element != kind {
+                        **element = LocalKind::Unknown;
+                    }
+                }
+            }
             HirStmt::Let(name, init_expr, _) | HirStmt::Var(name, init_expr, _) => {
                 let ty = infer_expr_type(init_expr, locals, functions, structs, table_indices)
                     .unwrap_or(WasmType::I64);
                 let kind = infer_expr_kind(init_expr, locals, functions, table_indices, anon_map);
                 let idx = (params_count + declared_locals.len()) as u32;
-                declared_locals.push(ty);
-                locals.insert(name.clone(), (idx, ty, kind));
+                // A closure captures the cell, not a copy: the frame's slot holds the
+                // cell address and every read and write below goes through it.
+                let (slot_ty, kind) = if boxed.contains(name) {
+                    (WasmType::I32, LocalKind::Cell(ty, Box::new(kind)))
+                } else {
+                    (ty, kind)
+                };
+                declared_locals.push(slot_ty);
+                locals.insert(name.clone(), (idx, slot_ty, kind));
             }
             HirStmt::CompoundAssign(op, HirExpr::Identifier(name, _), _, _)
                 if *op == BinaryOp::Add
@@ -3186,6 +3532,7 @@ fn pre_scan_stmts(
                     table_indices,
                     anon_map,
                     repeat_id,
+                    boxed,
                 )?;
                 for (_, elif_body) in &s.elif_branches {
                     pre_scan_stmts(
@@ -3198,6 +3545,7 @@ fn pre_scan_stmts(
                         table_indices,
                         anon_map,
                         repeat_id,
+                        boxed,
                     )?;
                 }
                 if let Some(else_branch) = &s.else_branch {
@@ -3211,6 +3559,7 @@ fn pre_scan_stmts(
                         table_indices,
                         anon_map,
                         repeat_id,
+                        boxed,
                     )?;
                 }
             }
@@ -3225,6 +3574,7 @@ fn pre_scan_stmts(
                     table_indices,
                     anon_map,
                     repeat_id,
+                    boxed,
                 )?;
             }
             HirStmt::Repeat(_, maybe_index, body, _) => {
@@ -3260,6 +3610,7 @@ fn pre_scan_stmts(
                     table_indices,
                     anon_map,
                     repeat_id,
+                    boxed,
                 )?;
             }
             HirStmt::Match(match_stmt) => {
@@ -3332,6 +3683,7 @@ fn pre_scan_stmts(
                         table_indices,
                         anon_map,
                         repeat_id,
+                        boxed,
                     )?;
                 }
                 if let Some(else_body) = &match_stmt.else_arm {
@@ -3345,6 +3697,7 @@ fn pre_scan_stmts(
                         table_indices,
                         anon_map,
                         repeat_id,
+                        boxed,
                     )?;
                 }
             }
@@ -3366,6 +3719,7 @@ fn pre_scan_stmts(
                     table_indices,
                     anon_map,
                     repeat_id,
+                    boxed,
                 )?;
                 pre_scan_stmts(
                     &attempt_stmt.handler,
@@ -3377,6 +3731,7 @@ fn pre_scan_stmts(
                     table_indices,
                     anon_map,
                     repeat_id,
+                    boxed,
                 )?;
             }
             HirStmt::Each(bindings, iterable, body, _) => {
@@ -3461,12 +3816,35 @@ fn pre_scan_stmts(
                     // A name rebound by a second loop keeps the slot the first loop
                     // gave it: a local's Wasm type is fixed at declaration, and a
                     // second `each k in ...` cannot turn an `i64` slot into an `i32`.
-                    let (slot, ty) = match locals.get(name) {
-                        Some(&(existing, existing_ty, _)) => (existing, existing_ty),
-                        None => {
-                            let slot = (params_count + declared_locals.len()) as u32;
-                            declared_locals.push(wanted);
-                            (slot, wanted)
+                    // A captured binding needs an `i32` slot for its cell pointer, so
+                    // a value-typed slot from an earlier loop is replaced instead.
+                    let existing = locals.get(name).cloned();
+                    // The value's representation, which is what a cell holds, is not
+                    // the slot's representation when the slot is a cell pointer.
+                    let value_ty = match &existing {
+                        Some((_, _, LocalKind::Cell(value_ty, _))) => *value_ty,
+                        Some((_, existing_ty, _)) => *existing_ty,
+                        None => wanted,
+                    };
+                    let (slot, slot_ty) = if boxed.contains(name) {
+                        match existing {
+                            Some((slot, WasmType::I32, LocalKind::Cell(..))) => {
+                                (slot, WasmType::I32)
+                            }
+                            _ => {
+                                let fresh = (params_count + declared_locals.len()) as u32;
+                                declared_locals.push(WasmType::I32);
+                                (fresh, WasmType::I32)
+                            }
+                        }
+                    } else {
+                        match existing {
+                            Some((slot, ty, _)) => (slot, ty),
+                            None => {
+                                let fresh = (params_count + declared_locals.len()) as u32;
+                                declared_locals.push(wanted);
+                                (fresh, wanted)
+                            }
                         }
                     };
                     let kind = if bindings.len() > 1 {
@@ -3480,7 +3858,15 @@ fn pre_scan_stmts(
                     } else {
                         element_kind.clone()
                     };
-                    locals.insert(name.clone(), (slot, ty, kind));
+                    // A binding a closure captures lives in a cell; the loop body
+                    // allocates a fresh one per iteration, so three closures built by
+                    // one loop keep three values.
+                    let kind = if boxed.contains(name) {
+                        LocalKind::Cell(value_ty, Box::new(kind))
+                    } else {
+                        kind
+                    };
+                    locals.insert(name.clone(), (slot, slot_ty, kind));
                 }
                 pre_scan_stmts(
                     body,
@@ -3492,6 +3878,7 @@ fn pre_scan_stmts(
                     table_indices,
                     anon_map,
                     repeat_id,
+                    boxed,
                 )?;
             }
             HirStmt::AwaitDo(stmts, _) => {
@@ -3505,6 +3892,7 @@ fn pre_scan_stmts(
                     table_indices,
                     anon_map,
                     repeat_id,
+                    boxed,
                 )?;
             }
             HirStmt::FnDecl(f) => {
@@ -3520,22 +3908,517 @@ fn pre_scan_stmts(
                     LocalKind::Unknown
                 };
                 locals.insert(f.name.clone(), (idx, WasmType::I32, fn_kind));
-                pre_scan_stmts(
-                    &f.body,
-                    params_count,
-                    locals,
-                    declared_locals,
-                    functions,
-                    structs,
-                    table_indices,
-                    anon_map,
-                    repeat_id,
-                )?;
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Decides which frame locals a nested closure captures, before any body compiles.
+///
+/// A closure body is emitted as its own Wasm frame, so a name it does not declare
+/// can only arrive through an environment the creation site builds. Knowing the
+/// capture list up front is what lets the owning frame keep those locals in a shared
+/// cell and lets the body read and write the same cell.
+fn collect_frame_captures(
+    program: &HirProgram,
+    func_decls: &[HirFunctionDecl],
+    functions: &mut FunctionTable,
+    structs: &HashMap<String, StructLayout>,
+    anon_map: &HashMap<SourceSpan, String>,
+) -> Result<(), WasmCompileError> {
+    // The entry script is a frame too. Its module bindings are globals, so only the
+    // locals it declares here can be captured.
+    let mut top_locals = HashMap::new();
+    let mut top_declared = Vec::new();
+    let mut top_repeat = 0;
+    pre_scan_stmts(
+        &program.statements,
+        0,
+        &mut top_locals,
+        &mut top_declared,
+        functions,
+        structs,
+        &HashMap::new(),
+        anon_map,
+        &mut top_repeat,
+        &HashSet::new(),
+    )?;
+    for name in functions.module_globals.keys() {
+        top_locals.remove(name);
+    }
+    analyze_frame(
+        "__top_level__",
+        &program.statements,
+        &top_locals,
+        functions,
+        structs,
+        anon_map,
+    )?;
+
+    for decl in func_decls {
+        let mut locals = HashMap::new();
+        let mut declared = Vec::new();
+        seed_frame_params(&decl.name, &decl.params, functions, structs, &mut locals);
+        let mut repeat_id = 0;
+        pre_scan_stmts(
+            &decl.body,
+            decl.params.len(),
+            &mut locals,
+            &mut declared,
+            functions,
+            structs,
+            &HashMap::new(),
+            anon_map,
+            &mut repeat_id,
+            &HashSet::new(),
+        )?;
+        analyze_frame(
+            &decl.name, &decl.body, &locals, functions, structs, anon_map,
+        )?;
+    }
+    Ok(())
+}
+
+/// Seeds a frame's parameters with the representation and kind the body will see.
+fn seed_frame_params(
+    frame_name: &str,
+    params: &[HirParam],
+    functions: &FunctionTable,
+    structs: &HashMap<String, StructLayout>,
+    locals: &mut HashMap<String, (u32, WasmType, LocalKind)>,
+) {
+    let struct_target = frame_name
+        .split_once('.')
+        .map(|(target, _)| target.to_string());
+    for (i, param) in params.iter().enumerate() {
+        let ty = functions
+            .get(frame_name)
+            .and_then(|(_, _, fn_type)| fn_type.params.get(i).copied())
+            .unwrap_or_else(|| param_wasm_type(param));
+        let kind = match annotated_kind(param.type_annotation.as_ref(), structs) {
+            LocalKind::Unknown
+                if (param.name == "self" || param.is_self)
+                    && struct_target
+                        .as_deref()
+                        .is_some_and(|s| structs.contains_key(s)) =>
+            {
+                LocalKind::Struct(struct_target.clone().unwrap_or_default())
+            }
+            LocalKind::Unknown => functions
+                .param_kinds
+                .get(frame_name)
+                .and_then(|row| row.get(i))
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| {
+                    if ty == WasmType::I32 {
+                        LocalKind::String
+                    } else {
+                        LocalKind::Unknown
+                    }
+                }),
+            other => other,
+        };
+        locals.insert(param.name.clone(), (i as u32, ty, kind));
+    }
+}
+
+/// Registers the captures of every closure in `body`, then recurses into each
+/// closure body as a frame of its own.
+fn analyze_frame(
+    frame: &str,
+    body: &[HirStmt],
+    frame_locals: &HashMap<String, (u32, WasmType, LocalKind)>,
+    functions: &mut FunctionTable,
+    structs: &HashMap<String, StructLayout>,
+    anon_map: &HashMap<SourceSpan, String>,
+) -> Result<(), WasmCompileError> {
+    let mut sites: Vec<ClosureSite> = Vec::new();
+    collect_closure_sites(body, anon_map, &mut sites);
+
+    let mut boxed = HashSet::new();
+    for site in sites {
+        let mut own: HashSet<String> = site.params.iter().map(|p| p.name.clone()).collect();
+        own.extend(site.body.iter().filter_map(|stmt| match stmt {
+            HirStmt::Let(name, ..) | HirStmt::Var(name, ..) => Some(name.clone()),
+            _ => None,
+        }));
+        let mut names: Vec<String> = free_names_in_body(site.body)
+            .into_iter()
+            .filter(|name| {
+                !own.contains(name)
+                    && !functions.contains_key(name)
+                    && !functions.module_globals.contains_key(name)
+                    && frame_locals.contains_key(name)
+            })
+            .collect();
+        // A nested `fn` may call itself: its own binding arrives through the
+        // environment like any other captured name, so recursion reads the record
+        // the creation site stored rather than a different one.
+        if let Some(binding) = &site.self_binding
+            && frame_locals.contains_key(binding)
+            && !names.iter().any(|name| name == binding)
+        {
+            names.push(binding.clone());
+        }
+        names.sort();
+        names.dedup();
+
+        if (site.is_async || site.awaits) && !names.is_empty() {
+            // A suspended body resumes with whatever environment the scheduler left
+            // in the shared slot, so this backend cannot express it.
+            return Err(WasmCompileError::UnsupportedExpr {
+                message: format!(
+                    "`async fn` closure `{}` captures from the enclosing frame and suspends, \
+                     so its environment would not survive the suspension; use --engine=vm",
+                    site.name
+                ),
+                span: site.span,
+            });
+        }
+        let self_name = site
+            .self_binding
+            .clone()
+            .filter(|binding| names.iter().any(|name| name == binding));
+        let captured: Vec<(String, WasmType, LocalKind)> = names
+            .iter()
+            .filter(|name| self_name.as_ref() != Some(*name))
+            .map(|name| {
+                let (_, ty, kind) = frame_locals[name].clone();
+                (name.clone(), ty, kind)
+            })
+            .collect();
+        for name in &names {
+            boxed.insert(name.clone());
+        }
+        // The `fn`'s own name is not a captured cell: the body reads its record
+        // from environment slot 0, which the creation site fills.
+        if let Some(binding) = &self_name {
+            boxed.remove(binding);
+        }
+
+        // The closure body's own frame sees its parameters, its captured cells and
+        // whatever it declares.
+        let mut inner = HashMap::new();
+        seed_frame_params(&site.name, site.params, functions, structs, &mut inner);
+        for (slot, (name, ty, kind)) in captured.iter().enumerate() {
+            inner.insert(
+                name.clone(),
+                (
+                    u32::try_from(slot + 1).unwrap_or(1),
+                    *ty,
+                    LocalKind::Cell(*ty, Box::new(kind.clone())),
+                ),
+            );
+        }
+        if let Some(binding) = &self_name {
+            let own_type_idx = functions.get(&site.name).map_or(0, |(_, t, _)| *t);
+            inner.insert(
+                binding.clone(),
+                (0, WasmType::I32, LocalKind::Fn(own_type_idx)),
+            );
+        }
+        let mut declared = Vec::new();
+        let mut repeat_id = 0;
+        pre_scan_stmts(
+            site.body,
+            site.params.len(),
+            &mut inner,
+            &mut declared,
+            functions,
+            structs,
+            &HashMap::new(),
+            anon_map,
+            &mut repeat_id,
+            &HashSet::new(),
+        )?;
+
+        functions.captures.insert(site.name.clone(), captured);
+        if let Some(binding) = &self_name {
+            functions
+                .self_binding
+                .insert(site.name.clone(), binding.clone());
+        }
+        analyze_frame(&site.name, site.body, &inner, functions, structs, anon_map)?;
+    }
+    functions.boxed.insert(frame.to_string(), boxed);
+    Ok(())
+}
+
+/// One closure creation site, as the frame that creates it sees it.
+struct ClosureSite<'a> {
+    name: String,
+    params: &'a [HirParam],
+    body: &'a [HirStmt],
+    /// The binding a nested `fn` declares, which its own body may call through.
+    self_binding: Option<String>,
+    is_async: bool,
+    awaits: bool,
+    span: SourceSpan,
+}
+
+fn collect_closure_sites<'a>(
+    body: &'a [HirStmt],
+    anon_map: &HashMap<SourceSpan, String>,
+    out: &mut Vec<ClosureSite<'a>>,
+) {
+    fn walk_expr<'a>(
+        expr: &'a HirExpr,
+        anon_map: &HashMap<SourceSpan, String>,
+        out: &mut Vec<ClosureSite<'a>>,
+    ) {
+        match expr {
+            HirExpr::Fn(func_expr) => {
+                if let Some(name) = anon_map.get(&func_expr.span) {
+                    // An async closure is emitted under the body's own name, which is
+                    // what `compile_function_body` is asked for.
+                    let name = if func_expr.is_async {
+                        format!("__async_body_{name}")
+                    } else {
+                        name.clone()
+                    };
+                    out.push(ClosureSite {
+                        name,
+                        params: &func_expr.params,
+                        body: &func_expr.body,
+                        self_binding: None,
+                        is_async: func_expr.is_async,
+                        awaits: body_awaits(&func_expr.body),
+                        span: func_expr.span,
+                    });
+                }
+            }
+            HirExpr::Unary(_, inner, _)
+            | HirExpr::Dot(inner, _, _)
+            | HirExpr::QuestionDot(inner, _, _)
+            | HirExpr::Await(inner, _)
+            | HirExpr::Try(inner, _) => walk_expr(inner, anon_map, out),
+            HirExpr::Binary(_, left, right, _) | HirExpr::OrElse(left, right, _) => {
+                walk_expr(left, anon_map, out);
+                walk_expr(right, anon_map, out);
+            }
+            HirExpr::Call(callee, args, _) => {
+                walk_expr(callee, anon_map, out);
+                for arg in args {
+                    walk_expr(&arg.value, anon_map, out);
+                }
+            }
+            HirExpr::Index(target, index, _) => {
+                walk_expr(target, anon_map, out);
+                walk_expr(index, anon_map, out);
+            }
+            HirExpr::List(items, _) => {
+                for item in items {
+                    walk_expr(item, anon_map, out);
+                }
+            }
+            HirExpr::Dict(entries, _) => {
+                for (key, value) in entries {
+                    walk_expr(key, anon_map, out);
+                    walk_expr(value, anon_map, out);
+                }
+            }
+            HirExpr::Construct(_, fields, _) => {
+                for (_, value) in fields {
+                    walk_expr(value, anon_map, out);
+                }
+            }
+            HirExpr::If(condition, then_value, else_value, _) => {
+                walk_expr(condition, anon_map, out);
+                walk_expr(then_value, anon_map, out);
+                walk_expr(else_value, anon_map, out);
+            }
+            HirExpr::With(base, fields, _) => {
+                walk_expr(base, anon_map, out);
+                for (_, value) in fields {
+                    walk_expr(value, anon_map, out);
+                }
+            }
+            HirExpr::Literal(..) | HirExpr::Identifier(..) => {}
+        }
+    }
+
+    fn walk_stmts<'a>(
+        stmts: &'a [HirStmt],
+        anon_map: &HashMap<SourceSpan, String>,
+        out: &mut Vec<ClosureSite<'a>>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Let(_, expr, _) | HirStmt::Var(_, expr, _) | HirStmt::Expr(expr) => {
+                    walk_expr(expr, anon_map, out);
+                }
+                HirStmt::Assign(target, value, _)
+                | HirStmt::CompoundAssign(_, target, value, _) => {
+                    walk_expr(target, anon_map, out);
+                    walk_expr(value, anon_map, out);
+                }
+                HirStmt::If(if_stmt) => {
+                    walk_expr(&if_stmt.condition, anon_map, out);
+                    walk_stmts(&if_stmt.then_branch, anon_map, out);
+                    for (condition, branch) in &if_stmt.elif_branches {
+                        walk_expr(condition, anon_map, out);
+                        walk_stmts(branch, anon_map, out);
+                    }
+                    if let Some(else_branch) = &if_stmt.else_branch {
+                        walk_stmts(else_branch, anon_map, out);
+                    }
+                }
+                HirStmt::While(condition, loop_body, _) => {
+                    walk_expr(condition, anon_map, out);
+                    walk_stmts(loop_body, anon_map, out);
+                }
+                HirStmt::Loop(loop_body, _) | HirStmt::AwaitDo(loop_body, _) => {
+                    walk_stmts(loop_body, anon_map, out);
+                }
+                HirStmt::Repeat(count, _, loop_body, _) => {
+                    walk_expr(count, anon_map, out);
+                    walk_stmts(loop_body, anon_map, out);
+                }
+                HirStmt::Each(_, iterable, loop_body, _) => {
+                    walk_expr(iterable, anon_map, out);
+                    walk_stmts(loop_body, anon_map, out);
+                }
+                HirStmt::Return(Some(expr), _) | HirStmt::Fail(expr, _) => {
+                    walk_expr(expr, anon_map, out);
+                }
+                HirStmt::Attempt(attempt) => {
+                    walk_stmts(&attempt.body, anon_map, out);
+                    walk_stmts(&attempt.handler, anon_map, out);
+                }
+                HirStmt::Match(match_stmt) => {
+                    walk_expr(&match_stmt.target, anon_map, out);
+                    for arm in &match_stmt.when_arms {
+                        walk_stmts(&arm.body, anon_map, out);
+                    }
+                    if let Some(else_arm) = &match_stmt.else_arm {
+                        walk_stmts(else_arm, anon_map, out);
+                    }
+                }
+                HirStmt::FnDecl(decl) => {
+                    if let Some(name) = anon_map.get(&decl.span) {
+                        let name = if decl.is_async {
+                            format!("__async_body_{name}")
+                        } else {
+                            name.clone()
+                        };
+                        out.push(ClosureSite {
+                            name,
+                            params: &decl.params,
+                            body: &decl.body,
+                            self_binding: Some(decl.name.clone()),
+                            is_async: decl.is_async,
+                            awaits: body_awaits(&decl.body),
+                            span: decl.span,
+                        });
+                    }
+                }
+                HirStmt::Break(_) | HirStmt::Continue(_) | HirStmt::Return(None, _) => {}
+            }
+        }
+    }
+
+    walk_stmts(body, anon_map, out);
+}
+
+/// Whether a body suspends at an `await`.
+fn body_awaits(body: &[HirStmt]) -> bool {
+    fn expr_awaits(expr: &HirExpr) -> bool {
+        let mut found = false;
+        visit_expr(expr, &mut |e| {
+            if matches!(e, HirExpr::Await(..)) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    fn stmts_await(stmts: &[HirStmt]) -> bool {
+        stmts.iter().any(|stmt| match stmt {
+            HirStmt::Expr(e) | HirStmt::Let(_, e, _) | HirStmt::Var(_, e, _) => expr_awaits(e),
+            HirStmt::Return(Some(e), _) | HirStmt::Fail(e, _) => expr_awaits(e),
+            HirStmt::Assign(t, e, _) | HirStmt::CompoundAssign(_, t, e, _) => {
+                expr_awaits(t) || expr_awaits(e)
+            }
+            HirStmt::If(s) => {
+                expr_awaits(&s.condition)
+                    || stmts_await(&s.then_branch)
+                    || s.elif_branches
+                        .iter()
+                        .any(|(c, b)| expr_awaits(c) || stmts_await(b))
+                    || s.else_branch.as_ref().is_some_and(|b| stmts_await(b))
+            }
+            HirStmt::While(c, b, _) => expr_awaits(c) || stmts_await(b),
+            HirStmt::Loop(..) | HirStmt::AwaitDo(..) => true,
+            HirStmt::Repeat(c, _, b, _) => expr_awaits(c) || stmts_await(b),
+            HirStmt::Each(_, it, b, _) => expr_awaits(it) || stmts_await(b),
+            HirStmt::Attempt(a) => stmts_await(&a.body) || stmts_await(&a.handler),
+            HirStmt::Match(m) => {
+                expr_awaits(&m.target)
+                    || m.when_arms.iter().any(|arm| stmts_await(&arm.body))
+                    || m.else_arm.as_ref().is_some_and(|b| stmts_await(b))
+            }
+            _ => false,
+        })
+    }
+
+    stmts_await(body)
+}
+
+/// Calls `visit` on every expression inside `expr`, including nested ones.
+fn visit_expr(expr: &HirExpr, visit: &mut impl FnMut(&HirExpr)) {
+    visit(expr);
+    match expr {
+        HirExpr::Unary(_, inner, _)
+        | HirExpr::Dot(inner, _, _)
+        | HirExpr::QuestionDot(inner, _, _)
+        | HirExpr::Await(inner, _)
+        | HirExpr::Try(inner, _) => visit_expr(inner, visit),
+        HirExpr::Binary(_, left, right, _) | HirExpr::OrElse(left, right, _) => {
+            visit_expr(left, visit);
+            visit_expr(right, visit);
+        }
+        HirExpr::Call(callee, args, _) => {
+            visit_expr(callee, visit);
+            for arg in args {
+                visit_expr(&arg.value, visit);
+            }
+        }
+        HirExpr::Index(target, index, _) => {
+            visit_expr(target, visit);
+            visit_expr(index, visit);
+        }
+        HirExpr::List(items, _) => {
+            for item in items {
+                visit_expr(item, visit);
+            }
+        }
+        HirExpr::Dict(entries, _) => {
+            for (key, value) in entries {
+                visit_expr(key, visit);
+                visit_expr(value, visit);
+            }
+        }
+        HirExpr::Construct(_, fields, _) => {
+            for (_, value) in fields {
+                visit_expr(value, visit);
+            }
+        }
+        HirExpr::If(condition, then_value, else_value, _) => {
+            visit_expr(condition, visit);
+            visit_expr(then_value, visit);
+            visit_expr(else_value, visit);
+        }
+        HirExpr::With(base, fields, _) => {
+            visit_expr(base, visit);
+            for (_, value) in fields {
+                visit_expr(value, visit);
+            }
+        }
+        HirExpr::Fn(_) | HirExpr::Literal(..) | HirExpr::Identifier(..) => {}
+    }
 }
 
 /// Compiles a single function's body into a WebAssembly `Function`.
@@ -3545,6 +4428,7 @@ fn compile_function_body(
     params: &[HirParam],
     param_types: &[WasmType],
     return_type: Option<WasmType>,
+    own_type_idx: u32,
     body: &[HirStmt],
     functions: &FunctionTable,
     structs: &HashMap<String, StructLayout>,
@@ -3680,6 +4564,25 @@ fn compile_function_body(
         (dot_temp_idx, WasmType::I32, LocalKind::Int),
     );
 
+    // Handle of the list a group or join is built on, and the list it produces.
+    for name in ["__join_out", "__join_result"] {
+        let idx = (params.len() + declared_locals.len()) as u32;
+        declared_locals.push(WasmType::I32);
+        locals.insert(name.to_string(), (idx, WasmType::I32, LocalKind::Int));
+    }
+
+    // Best result and its elapsed virtual time while scanning a `task.race` list.
+    for name in [
+        "__race_best",
+        "__race_ticks",
+        "__race_value",
+        "__race_elapsed",
+    ] {
+        let idx = (params.len() + declared_locals.len()) as u32;
+        declared_locals.push(WasmType::I64);
+        locals.insert(name.to_string(), (idx, WasmType::I64, LocalKind::Int));
+    }
+
     // Dedicated staging for a guarded write's previous value. The generic scratch
     // pool is reused by every nested expression, and the value has to survive until
     // the boundary check.
@@ -3690,8 +4593,39 @@ fn compile_function_body(
         (journal_prev_idx, WasmType::I64, LocalKind::Unknown),
     );
 
+    // Scratch for closure calls and closure creation, keyed by nesting depth. The
+    // environment pointer is saved before a call and restored after it, and the
+    // result is staged per representation so restoring does not clobber it.
+    for d in 0..8 {
+        for (prefix, ty) in [
+            ("__env_save_", WasmType::I32),
+            ("__env_ret_i32_", WasmType::I32),
+            ("__env_ret_i64_", WasmType::I64),
+            ("__env_ret_f64_", WasmType::F64),
+            ("__env_new_", WasmType::I32),
+            ("__rec_new_", WasmType::I32),
+            // Staging for a value being moved into a fresh cell: the cell has to
+            // be allocated between computing the value and storing it.
+            ("__cell_val_i32_", WasmType::I32),
+            ("__cell_val_i64_", WasmType::I64),
+            ("__cell_val_f64_", WasmType::F64),
+            // Result-kind tag of a call whose callee kind is not known statically.
+            ("__dyn_kind_", WasmType::I32),
+            // Staged container and position of an indexed read, so a negative
+            // position can be counted from the end.
+            ("__index_container_", WasmType::I32),
+            ("__index_value_", WasmType::I32),
+        ] {
+            let idx = (params.len() + declared_locals.len()) as u32;
+            declared_locals.push(ty);
+            locals.insert(format!("{prefix}{d}"), (idx, ty, LocalKind::Unknown));
+        }
+    }
+
     // Pre-scan pass to register all local variable declarations (let/var/repeat)
     let mut pre_scan_repeat_id = 0;
+    let no_boxed = HashSet::new();
+    let boxed = functions.boxed.get(func_name).unwrap_or(&no_boxed);
     pre_scan_stmts(
         body,
         params.len(),
@@ -3702,6 +4636,7 @@ fn compile_function_body(
         table_indices,
         anon_map,
         &mut pre_scan_repeat_id,
+        boxed,
     )?;
 
     // A module binding declared by the entry script lives in its global, not in a
@@ -3712,6 +4647,63 @@ fn compile_function_body(
         for name in functions.module_globals.keys() {
             locals.remove(name);
         }
+    }
+
+    // A closure frame: captured cells arrive through the environment the creation
+    // site built, and a nested `fn` reads its own record from slot 0.
+    let self_binding = functions.self_binding.get(func_name).cloned();
+    if let Some(binding) = &self_binding {
+        let idx = (params.len() + declared_locals.len()) as u32;
+        declared_locals.push(WasmType::I32);
+        locals.insert(
+            binding.clone(),
+            (idx, WasmType::I32, LocalKind::Fn(own_type_idx)),
+        );
+    }
+    let captures = functions
+        .captures
+        .get(func_name)
+        .cloned()
+        .unwrap_or_default();
+    let mut capture_seeds: Vec<(u32, usize)> = Vec::with_capacity(captures.len());
+    for (i, (name, ty, kind)) in captures.iter().enumerate() {
+        let slot = (params.len() + declared_locals.len()) as u32;
+        declared_locals.push(WasmType::I32);
+        locals.insert(
+            name.clone(),
+            (
+                slot,
+                WasmType::I32,
+                LocalKind::Cell(*ty, Box::new(kind.clone())),
+            ),
+        );
+        capture_seeds.push((slot, i));
+    }
+
+    // A captured parameter keeps the function's signature slot, so the frame boxes
+    // it once at entry and reads and writes go through the cell from then on.
+    let mut boxed_param_seeds: Vec<(u32, u32, WasmType)> = Vec::new();
+    for (i, param) in params.iter().enumerate() {
+        if !boxed.contains(&param.name) {
+            continue;
+        }
+        let Some((_, param_ty, kind)) = locals.get(&param.name).cloned() else {
+            continue;
+        };
+        if matches!(kind, LocalKind::Cell(..)) {
+            continue;
+        }
+        let slot = (params.len() + declared_locals.len()) as u32;
+        declared_locals.push(WasmType::I32);
+        locals.insert(
+            param.name.clone(),
+            (
+                slot,
+                WasmType::I32,
+                LocalKind::Cell(param_ty, Box::new(kind)),
+            ),
+        );
+        boxed_param_seeds.push((slot, i as u32, param_ty));
     }
 
     // Build the Wasm function with its locals declaration
@@ -3733,6 +4725,35 @@ fn compile_function_body(
     };
     let mut control_stack: Vec<ControlFrame> = Vec::new();
     let mut emit_repeat_id = 0;
+
+    // Seed the closure frame from the environment the caller installed.
+    if let Some(binding) = &self_binding {
+        let (slot, _, _) = locals[binding];
+        func.instruction(&Instruction::GlobalGet(async_helpers.env_global));
+        func.instruction(&Instruction::I32Load(MemArg {
+            offset: 0,
+            align: 2,
+            memory_index: 0,
+        }));
+        func.instruction(&Instruction::LocalSet(slot));
+    }
+    for (slot, i) in &capture_seeds {
+        func.instruction(&Instruction::GlobalGet(async_helpers.env_global));
+        func.instruction(&Instruction::I32Load(MemArg {
+            offset: (4 * (usize::from(self_binding.is_some()) + *i)) as u64,
+            align: 2,
+            memory_index: 0,
+        }));
+        func.instruction(&Instruction::LocalSet(*slot));
+    }
+    for (slot, param_slot, ty) in &boxed_param_seeds {
+        func.instruction(&Instruction::I32Const(8));
+        func.instruction(&Instruction::Call(alloc_func_idx));
+        func.instruction(&Instruction::LocalSet(*slot));
+        func.instruction(&Instruction::LocalGet(*slot));
+        func.instruction(&Instruction::LocalGet(*param_slot));
+        emit_mem_store(&mut func, *ty, 3);
+    }
 
     // Every mutating function owns its mutation journal: an entry left by the
     // caller must not be restored by this boundary. The read-only `invariant`
@@ -3981,7 +5002,35 @@ fn compile_stmts(
                     func.instruction(&Instruction::GlobalSet(global_idx));
                     continue;
                 }
-                let (local_idx, local_ty, _) = locals[name];
+                let (local_idx, local_ty, ref local_kind) = locals[name];
+                // A captured binding lives in a shared cell, so the declaration makes
+                // the cell and writes the initial value through it.
+                if let LocalKind::Cell(value_ty, _) = local_kind {
+                    let value_ty = *value_ty;
+                    func.instruction(&Instruction::I32Const(8));
+                    func.instruction(&Instruction::Call(alloc_func_idx));
+                    func.instruction(&Instruction::LocalSet(local_idx));
+                    func.instruction(&Instruction::LocalGet(local_idx));
+                    let expr_ty = compile_expr(
+                        init_expr,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, expr_ty, value_ty);
+                    emit_mem_store(func, value_ty, 3);
+                    continue;
+                }
                 let expr_ty = compile_expr(
                     init_expr,
                     func,
@@ -4003,25 +5052,48 @@ fn compile_stmts(
             }
             HirStmt::Assign(target, expr, span) => match target {
                 HirExpr::Identifier(name, _) => {
-                    if let Some(&(local_idx, target_ty, _)) = locals.get(name) {
-                        let expr_ty = compile_expr(
-                            expr,
-                            func,
-                            locals,
-                            functions,
-                            control_stack,
-                            structs,
-                            static_strings,
-                            table_indices,
-                            anon_map,
-                            indirect_sigs,
-                            alloc_func_idx,
-                            async_helpers,
-                            struct_depth,
-                            call_depth,
-                        )?;
-                        coerce_type(func, expr_ty, target_ty);
-                        func.instruction(&Instruction::LocalSet(local_idx));
+                    if let Some(&(local_idx, target_ty, ref target_kind)) = locals.get(name) {
+                        if let LocalKind::Cell(value_ty, _) = target_kind {
+                            let value_ty = *value_ty;
+                            func.instruction(&Instruction::LocalGet(local_idx));
+                            let expr_ty = compile_expr(
+                                expr,
+                                func,
+                                locals,
+                                functions,
+                                control_stack,
+                                structs,
+                                static_strings,
+                                table_indices,
+                                anon_map,
+                                indirect_sigs,
+                                alloc_func_idx,
+                                async_helpers,
+                                struct_depth,
+                                call_depth,
+                            )?;
+                            coerce_type(func, expr_ty, value_ty);
+                            emit_mem_store(func, value_ty, 3);
+                        } else {
+                            let expr_ty = compile_expr(
+                                expr,
+                                func,
+                                locals,
+                                functions,
+                                control_stack,
+                                structs,
+                                static_strings,
+                                table_indices,
+                                anon_map,
+                                indirect_sigs,
+                                alloc_func_idx,
+                                async_helpers,
+                                struct_depth,
+                                call_depth,
+                            )?;
+                            coerce_type(func, expr_ty, target_ty);
+                            func.instruction(&Instruction::LocalSet(local_idx));
+                        }
                     } else if let Some(&(global_idx, global_ty, _)) =
                         functions.module_globals.get(name)
                     {
@@ -4534,6 +5606,91 @@ fn compile_stmts(
             HirStmt::CompoundAssign(op, target, expr, span) => match target {
                 HirExpr::Identifier(name, _) => {
                     if let Some(&(local_idx, target_ty, ref target_kind)) = locals.get(name) {
+                        if let LocalKind::Cell(value_ty, inner) = target_kind {
+                            let value_ty = *value_ty;
+                            if *op == BinaryOp::Add && matches!(**inner, LocalKind::String) {
+                                func.instruction(&Instruction::LocalGet(local_idx));
+                                func.instruction(&Instruction::LocalGet(local_idx));
+                                emit_mem_load(func, WasmType::I32);
+                                let expr_kind = infer_expr_kind(
+                                    expr,
+                                    locals,
+                                    functions,
+                                    table_indices,
+                                    anon_map,
+                                );
+                                let expr_ty = compile_expr(
+                                    expr,
+                                    func,
+                                    locals,
+                                    functions,
+                                    control_stack,
+                                    structs,
+                                    static_strings,
+                                    table_indices,
+                                    anon_map,
+                                    indirect_sigs,
+                                    alloc_func_idx,
+                                    async_helpers,
+                                    struct_depth,
+                                    call_depth,
+                                )?;
+                                match expr_kind {
+                                    LocalKind::String => {
+                                        coerce_type(func, expr_ty, WasmType::I32);
+                                    }
+                                    LocalKind::Int => {
+                                        coerce_type(func, expr_ty, WasmType::I64);
+                                        let (int_to_str_idx, _, _) = functions["__aipo_int_to_str"];
+                                        func.instruction(&Instruction::Call(int_to_str_idx));
+                                    }
+                                    LocalKind::Bool => {
+                                        coerce_type(func, expr_ty, WasmType::I32);
+                                        let (bool_to_str_idx, _, _) =
+                                            functions["__aipo_bool_to_str"];
+                                        func.instruction(&Instruction::Call(bool_to_str_idx));
+                                    }
+                                    _ => {
+                                        if expr_ty == WasmType::I64 {
+                                            let (int_to_str_idx, _, _) =
+                                                functions["__aipo_int_to_str"];
+                                            func.instruction(&Instruction::Call(int_to_str_idx));
+                                        } else {
+                                            coerce_type(func, expr_ty, WasmType::I32);
+                                        }
+                                    }
+                                }
+                                let (str_concat_idx, _, _) = functions["__aipo_str_concat"];
+                                func.instruction(&Instruction::Call(str_concat_idx));
+                                emit_mem_store(func, WasmType::I32, 2);
+                            } else {
+                                func.instruction(&Instruction::LocalGet(local_idx));
+                                func.instruction(&Instruction::LocalGet(local_idx));
+                                emit_mem_load(func, value_ty);
+                                let expr_ty = compile_expr(
+                                    expr,
+                                    func,
+                                    locals,
+                                    functions,
+                                    control_stack,
+                                    structs,
+                                    static_strings,
+                                    table_indices,
+                                    anon_map,
+                                    indirect_sigs,
+                                    alloc_func_idx,
+                                    async_helpers,
+                                    struct_depth,
+                                    call_depth,
+                                )?;
+                                emit_binary_op(func, *op, value_ty, expr_ty, *span)?;
+                                emit_mem_store(func, value_ty, 3);
+                            }
+                            // `target_ty` is the cell pointer; the value type came from
+                            // the kind.
+                            let _ = target_ty;
+                            continue;
+                        }
                         if *op == BinaryOp::Add && matches!(target_kind, LocalKind::String) {
                             func.instruction(&Instruction::LocalGet(local_idx));
                             let expr_kind =
@@ -5354,36 +6511,63 @@ fn compile_stmts(
                 )?;
             }
             HirStmt::FnDecl(f) => {
-                // A nested `fn` compiles into its own frame. Naming an enclosing
-                // local would read a slot that frame does not have — the previous
-                // behaviour silently produced `none`, which is worse than saying the
-                // backend cannot express it.
-                let mut own: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
-                own.insert(f.name.clone());
-                // Only a *value* binding is unrepresentable: a nested `fn` naming a
-                // sibling function just needs the sibling's table index, which every
-                // frame can reach.
-                let free = free_names_in_body(&f.body);
-                if let Some(captured) = free.iter().find(|name| {
-                    !own.contains(*name)
-                        && !functions.symbols.contains_key(*name)
-                        && locals.contains_key(*name)
-                }) {
+                // A nested `fn` becomes the same record a `fn` expression does, with
+                // its own name as environment slot 0 so the body can recurse.
+                let Some(anon_name) = anon_map.get(&f.span).cloned() else {
                     return Err(WasmCompileError::UnsupportedExpr {
-                        message: format!(
-                            "nested `fn {}` captures `{captured}` from the enclosing frame; use --engine=vm",
-                            f.name
-                        ),
+                        message: format!("nested `fn {}` has no registered body", f.name),
                         span: f.span,
                     });
+                };
+                let body_name = if f.is_async {
+                    format!("__async_body_{anon_name}")
+                } else {
+                    anon_name.clone()
+                };
+                let table_idx = table_indices
+                    .get(&anon_name)
+                    .or_else(|| table_indices.get(&body_name))
+                    .copied();
+                let (Some(table_idx), Some(&(local_idx, _, _))) = (table_idx, locals.get(&f.name))
+                else {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: format!("nested `fn {}` could not be bound", f.name),
+                        span: f.span,
+                    });
+                };
+                let captures = functions
+                    .captures
+                    .get(&body_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut cell_slots = Vec::with_capacity(captures.len());
+                for (name, _, _) in &captures {
+                    match locals.get(name) {
+                        Some(&(slot, _, LocalKind::Cell(..))) => cell_slots.push(slot),
+                        _ => {
+                            return Err(WasmCompileError::UnsupportedExpr {
+                                message: format!(
+                                    "nested `fn {}` captures `{name}`, which this frame does \
+                                     not hold in a shared cell; use --engine=vm",
+                                    f.name
+                                ),
+                                span: f.span,
+                            });
+                        }
+                    }
                 }
-                if let Some(anon_name) = anon_map.get(&f.span)
-                    && let Some(&table_idx) = table_indices.get(anon_name)
-                    && let Some(&(local_idx, _, _)) = locals.get(&f.name)
-                {
-                    func.instruction(&Instruction::I32Const(table_idx as i32));
-                    func.instruction(&Instruction::LocalSet(local_idx));
-                }
+                let depth = call_depth.min(7);
+                emit_closure_record(
+                    func,
+                    alloc_func_idx,
+                    table_idx,
+                    &cell_slots,
+                    functions.self_binding.contains_key(&body_name),
+                    locals[&format!("__env_new_{depth}")].0,
+                    locals[&format!("__rec_new_{depth}")].0,
+                    kind_tag(functions.return_kinds.get(&body_name)),
+                );
+                func.instruction(&Instruction::LocalSet(local_idx));
             }
         }
 
@@ -5916,7 +7100,13 @@ fn compile_each_stmt(
     // key (a `Dict` key, or the positional index for a List/Range) and the second
     // is the value.
     if bindings.len() == 1 {
-        let (slot, slot_ty, _) = locals[&bindings[0]];
+        let (slot, slot_ty, ref binding_kind) = locals[&bindings[0]];
+        // A captured binding holds a cell pointer; the value's own representation is
+        // what the branch below has to produce.
+        let (value_ty, is_cell) = match binding_kind {
+            LocalKind::Cell(value_ty, _) => (*value_ty, true),
+            _ => (slot_ty, false),
+        };
         if is_string {
             let (str_char_idx, _, _) = functions["__aipo_str_char"];
             func.instruction(&Instruction::LocalGet(seq_slot));
@@ -5925,7 +7115,7 @@ fn compile_each_stmt(
             func.instruction(&Instruction::Call(str_char_idx));
             // The binding slot may have been declared `i64` by pre-scan before the
             // iterable's kind was known.
-            if slot_ty != WasmType::I32 {
+            if value_ty != WasmType::I32 {
                 func.instruction(&Instruction::I64ExtendI32U);
             }
         } else if is_dict {
@@ -5938,7 +7128,7 @@ fn compile_each_stmt(
             // The entry stores the raw key as `i64`; the slot's own type decides
             // whether it narrows. Pre-scan may have declared the slot `i64` when the
             // iterable's kind was not yet known.
-            if slot_ty == WasmType::I32 {
+            if value_ty == WasmType::I32 {
                 func.instruction(&Instruction::I32WrapI64);
             }
         } else if is_range {
@@ -5957,10 +7147,22 @@ fn compile_each_stmt(
             func.instruction(&Instruction::I32WrapI64);
             func.instruction(&Instruction::Call(list_get_idx));
         }
-        func.instruction(&Instruction::LocalSet(slot));
+        if is_cell {
+            store_new_cell(func, alloc_func_idx, slot, value_ty, locals, call_depth);
+        } else {
+            func.instruction(&Instruction::LocalSet(slot));
+        }
     } else if bindings.len() >= 2 {
-        let (key_slot, key_ty, _) = locals[&bindings[0]];
-        let (value_slot, value_ty, _) = locals[&bindings[1]];
+        let (key_slot, key_slot_ty, ref key_kind) = locals[&bindings[0]];
+        let (value_slot, value_slot_ty, ref value_kind) = locals[&bindings[1]];
+        let (key_ty, key_is_cell) = match key_kind {
+            LocalKind::Cell(value_ty, _) => (*value_ty, true),
+            _ => (key_slot_ty, false),
+        };
+        let (value_ty, value_is_cell) = match value_kind {
+            LocalKind::Cell(value_ty, _) => (*value_ty, true),
+            _ => (value_slot_ty, false),
+        };
         if is_dict {
             let (dict_key_idx, _, _) = functions["__aipo_dict_key_at"];
             let (dict_value_idx, _, _) = functions["__aipo_dict_value_at"];
@@ -5968,13 +7170,14 @@ fn compile_each_stmt(
             func.instruction(&Instruction::LocalGet(cur_slot));
             func.instruction(&Instruction::I32WrapI64);
             func.instruction(&Instruction::Call(dict_key_idx));
-            // The entry stores the raw key as `i64`; the slot's own type decides
-            // whether it narrows, since a name may have been declared `i64` by an
-            // earlier loop over a non-dict collection.
             if key_ty == WasmType::I32 {
                 func.instruction(&Instruction::I32WrapI64);
             }
-            func.instruction(&Instruction::LocalSet(key_slot));
+            if key_is_cell {
+                store_new_cell(func, alloc_func_idx, key_slot, key_ty, locals, call_depth);
+            } else {
+                func.instruction(&Instruction::LocalSet(key_slot));
+            }
             func.instruction(&Instruction::LocalGet(seq_slot));
             func.instruction(&Instruction::LocalGet(cur_slot));
             func.instruction(&Instruction::I32WrapI64);
@@ -5982,7 +7185,18 @@ fn compile_each_stmt(
             if value_ty == WasmType::I32 {
                 func.instruction(&Instruction::I32WrapI64);
             }
-            func.instruction(&Instruction::LocalSet(value_slot));
+            if value_is_cell {
+                store_new_cell(
+                    func,
+                    alloc_func_idx,
+                    value_slot,
+                    value_ty,
+                    locals,
+                    call_depth,
+                );
+            } else {
+                func.instruction(&Instruction::LocalSet(value_slot));
+            }
             control_stack.push(ControlFrame::RepeatStep);
             func.instruction(&Instruction::Block(BlockType::Empty));
             compile_stmts(
@@ -6023,7 +7237,11 @@ fn compile_each_stmt(
             return Ok(());
         }
         func.instruction(&Instruction::LocalGet(cur_slot));
-        func.instruction(&Instruction::LocalSet(key_slot));
+        if key_is_cell {
+            store_new_cell(func, alloc_func_idx, key_slot, key_ty, locals, call_depth);
+        } else {
+            func.instruction(&Instruction::LocalSet(key_slot));
+        }
 
         if is_range {
             func.instruction(&Instruction::LocalGet(seq_slot));
@@ -6041,7 +7259,18 @@ fn compile_each_stmt(
             func.instruction(&Instruction::I32WrapI64);
             func.instruction(&Instruction::Call(list_get_idx));
         }
-        func.instruction(&Instruction::LocalSet(value_slot));
+        if value_is_cell {
+            store_new_cell(
+                func,
+                alloc_func_idx,
+                value_slot,
+                value_ty,
+                locals,
+                call_depth,
+            );
+        } else {
+            func.instruction(&Instruction::LocalSet(value_slot));
+        }
     }
 
     control_stack.push(ControlFrame::RepeatStep);
@@ -6583,6 +7812,188 @@ fn compile_attempt_stmt(
     Ok(())
 }
 
+/// Leaves the position of an indexed read on the stack, counting a negative one
+/// from the end, as canon does.
+///
+/// Both the container and the position are staged: the length call needs the
+/// container back after the index expression has already run.
+fn emit_positional_index(func: &mut Function, container_slot: u32, index_slot: u32, len_idx: u32) {
+    func.instruction(&Instruction::LocalGet(index_slot));
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::I32LtS);
+    func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+    func.instruction(&Instruction::LocalGet(index_slot));
+    func.instruction(&Instruction::LocalGet(container_slot));
+    func.instruction(&Instruction::Call(len_idx));
+    func.instruction(&Instruction::I32WrapI64);
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::Else);
+    func.instruction(&Instruction::LocalGet(index_slot));
+    func.instruction(&Instruction::End);
+}
+
+/// Emits a load of a cell's contents: the address is already on the stack.
+fn emit_mem_load(func: &mut Function, ty: WasmType) {
+    let _ = match ty {
+        WasmType::I32 => func.instruction(&Instruction::I32Load(MemArg {
+            offset: 0,
+            align: 2,
+            memory_index: 0,
+        })),
+        WasmType::I64 => func.instruction(&Instruction::I64Load(MemArg {
+            offset: 0,
+            align: 3,
+            memory_index: 0,
+        })),
+        WasmType::F64 => func.instruction(&Instruction::F64Load(MemArg {
+            offset: 0,
+            align: 3,
+            memory_index: 0,
+        })),
+    };
+}
+
+/// Emits a store of a cell's contents: the address is pushed below the value.
+fn emit_mem_store(func: &mut Function, ty: WasmType, _align: u32) {
+    // Alignment is a promise to the engine, not a hint: a natural alignment larger
+    // than the type allows is invalid, so it comes from the type.
+    let align = match ty {
+        WasmType::I32 => 2,
+        WasmType::I64 | WasmType::F64 => 3,
+    };
+    let _ = match ty {
+        WasmType::I32 => func.instruction(&Instruction::I32Store(MemArg {
+            offset: 0,
+            align,
+            memory_index: 0,
+        })),
+        WasmType::I64 => func.instruction(&Instruction::I64Store(MemArg {
+            offset: 0,
+            align,
+            memory_index: 0,
+        })),
+        WasmType::F64 => func.instruction(&Instruction::F64Store(MemArg {
+            offset: 0,
+            align,
+            memory_index: 0,
+        })),
+    };
+}
+
+/// Allocates a fresh cell, stores the value on the stack into it, and points the
+/// binding's slot at it.
+///
+/// A fresh cell per store is deliberate: a loop that builds one closure per
+/// iteration gives each closure its own box, so three closures keep three values.
+fn store_new_cell(
+    func: &mut Function,
+    alloc_func_idx: u32,
+    slot: u32,
+    value_ty: WasmType,
+    locals: &HashMap<String, (u32, WasmType, LocalKind)>,
+    call_depth: usize,
+) {
+    let depth = call_depth.min(7);
+    let suffix = match value_ty {
+        WasmType::I32 => "i32",
+        WasmType::I64 => "i64",
+        WasmType::F64 => "f64",
+    };
+    let value_slot = locals[&format!("__cell_val_{suffix}_{depth}")].0;
+    let cell_slot = locals[&format!("__env_new_{depth}")].0;
+    func.instruction(&Instruction::LocalSet(value_slot));
+    func.instruction(&Instruction::I32Const(8));
+    func.instruction(&Instruction::Call(alloc_func_idx));
+    func.instruction(&Instruction::LocalSet(cell_slot));
+    func.instruction(&Instruction::LocalGet(cell_slot));
+    func.instruction(&Instruction::LocalGet(value_slot));
+    emit_mem_store(func, value_ty, 3);
+    func.instruction(&Instruction::LocalGet(cell_slot));
+    func.instruction(&Instruction::LocalSet(slot));
+}
+
+/// Numeric tag a closure record carries for its result's kind.
+///
+/// A call through a dict value or a parameter cannot know the callee's return
+/// kind, so the record answers for it and the print path dispatches at runtime.
+fn kind_tag(kind: Option<&LocalKind>) -> i32 {
+    match kind {
+        Some(LocalKind::Bool) => 1,
+        Some(LocalKind::Float) => 2,
+        Some(LocalKind::String) => 3,
+        Some(LocalKind::List(_)) => 4,
+        Some(LocalKind::Dict(..)) => 5,
+        Some(LocalKind::Struct(_)) => 6,
+        _ => 0,
+    }
+}
+
+/// Builds a closure record `{table_idx @0, env @4, ret_kind @8}` and leaves it on the stack.
+///
+/// The environment is an array of cell addresses. A nested `fn` reserves slot 0
+/// for its own record, so recursion inside the body finds the same record the
+/// creation site stored.
+#[allow(clippy::too_many_arguments)]
+fn emit_closure_record(
+    func: &mut Function,
+    alloc_func_idx: u32,
+    table_idx: u32,
+    cell_slots: &[u32],
+    self_binding: bool,
+    env_new_slot: u32,
+    rec_new_slot: u32,
+    ret_kind: i32,
+) {
+    let offset = usize::from(self_binding);
+    let count = (cell_slots.len() + offset).max(1);
+    func.instruction(&Instruction::I32Const((count * 4) as i32));
+    func.instruction(&Instruction::Call(alloc_func_idx));
+    func.instruction(&Instruction::LocalSet(env_new_slot));
+    for (i, slot) in cell_slots.iter().enumerate() {
+        func.instruction(&Instruction::LocalGet(env_new_slot));
+        func.instruction(&Instruction::LocalGet(*slot));
+        func.instruction(&Instruction::I32Store(MemArg {
+            offset: ((i + offset) * 4) as u64,
+            align: 2,
+            memory_index: 0,
+        }));
+    }
+    func.instruction(&Instruction::I32Const(12));
+    func.instruction(&Instruction::Call(alloc_func_idx));
+    func.instruction(&Instruction::LocalSet(rec_new_slot));
+    func.instruction(&Instruction::LocalGet(rec_new_slot));
+    func.instruction(&Instruction::I32Const(table_idx as i32));
+    func.instruction(&Instruction::I32Store(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalGet(rec_new_slot));
+    func.instruction(&Instruction::LocalGet(env_new_slot));
+    func.instruction(&Instruction::I32Store(MemArg {
+        offset: 4,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalGet(rec_new_slot));
+    func.instruction(&Instruction::I32Const(ret_kind));
+    func.instruction(&Instruction::I32Store(MemArg {
+        offset: 8,
+        align: 2,
+        memory_index: 0,
+    }));
+    if self_binding {
+        func.instruction(&Instruction::LocalGet(env_new_slot));
+        func.instruction(&Instruction::LocalGet(rec_new_slot));
+        func.instruction(&Instruction::I32Store(MemArg {
+            offset: 0,
+            align: 2,
+            memory_index: 0,
+        }));
+    }
+    func.instruction(&Instruction::LocalGet(rec_new_slot));
+}
+
 /// Compresses a slice of local types into run-length encoded `(count, ValType)` pairs.
 fn compress_locals(types: &[WasmType]) -> Vec<(u32, ValType)> {
     let mut compressed = Vec::new();
@@ -6626,6 +8037,137 @@ fn is_string_or_format_expr(
         }
         _ => false,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Whether a call's callee is a value whose signature this frame cannot see.
+///
+/// `Case 2` of the call path falls back to the uniform ABI for exactly these
+/// callees, so the result's real kind is only in the closure record: a function
+/// held in a dict, a list, or reached through a parameter.
+fn indirect_result_is_dynamic(
+    callee: &HirExpr,
+    locals: &HashMap<String, (u32, WasmType, LocalKind)>,
+    functions: &FunctionTable,
+) -> bool {
+    match callee {
+        // A literal `fn` at the call site is compiled directly, so its signature
+        // is known.
+        HirExpr::Fn(_) => false,
+        HirExpr::Identifier(name, _) => {
+            let local_fn = matches!(locals.get(name), Some((_, _, LocalKind::Fn(_))));
+            let global_fn = matches!(
+                functions.module_globals.get(name),
+                Some((_, _, LocalKind::Fn(_)))
+            );
+            !local_fn
+                && !global_fn
+                && !functions.contains_key(name)
+                && !functions.builtin_is_unshadowed(name)
+        }
+        // A call on a dot is a method, a builtin or a property, and the call path
+        // dispatches those itself. Treating one as a bare value would read a tag
+        // that no record wrote.
+        HirExpr::Dot(..) => false,
+        _ => true,
+    }
+}
+
+/// Emits `join` over a list of task handles, leaving a new list of the values the
+/// tasks produced, in list order.
+///
+/// `task.all` and a group's `wait` share this: both await every member, and the
+/// order is the one the members were given.
+fn emit_task_join_list(
+    func: &mut Function,
+    tasks_slot: u32,
+    locals: &HashMap<String, (u32, WasmType, LocalKind)>,
+    functions: &FunctionTable,
+    await_idx: u32,
+    call_depth: usize,
+) {
+    let (list_new_idx, _, _) = functions["__aipo_list_new"];
+    let (list_len_idx, _, _) = functions["__aipo_list_len"];
+    let (list_get_idx, _, _) = functions["__aipo_list_get"];
+    let (list_add_idx, _, _) = functions["__aipo_list_add"];
+    let idx_slot = locals[&format!("__i64_temp_{}", call_depth.min(7))].0;
+    let len_slot = locals[&format!("__i64_temp_{}", (call_depth + 1).min(7))].0;
+    let out_slot = locals["__join_result"].0;
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::Call(list_new_idx));
+    func.instruction(&Instruction::LocalSet(out_slot));
+    func.instruction(&Instruction::I64Const(0));
+    func.instruction(&Instruction::LocalSet(idx_slot));
+    func.instruction(&Instruction::LocalGet(tasks_slot));
+    func.instruction(&Instruction::Call(list_len_idx));
+    func.instruction(&Instruction::LocalSet(len_slot));
+    func.instruction(&Instruction::Block(BlockType::Empty));
+    func.instruction(&Instruction::Loop(BlockType::Empty));
+    func.instruction(&Instruction::LocalGet(idx_slot));
+    func.instruction(&Instruction::LocalGet(len_slot));
+    func.instruction(&Instruction::I64GeS);
+    func.instruction(&Instruction::BrIf(1));
+    func.instruction(&Instruction::LocalGet(out_slot));
+    func.instruction(&Instruction::LocalGet(tasks_slot));
+    func.instruction(&Instruction::LocalGet(idx_slot));
+    func.instruction(&Instruction::I32WrapI64);
+    func.instruction(&Instruction::Call(list_get_idx));
+    func.instruction(&Instruction::I32WrapI64);
+    func.instruction(&Instruction::Call(await_idx));
+    func.instruction(&Instruction::Call(list_add_idx));
+    func.instruction(&Instruction::Drop);
+    func.instruction(&Instruction::LocalGet(idx_slot));
+    func.instruction(&Instruction::I64Const(1));
+    func.instruction(&Instruction::I64Add);
+    func.instruction(&Instruction::LocalSet(idx_slot));
+    func.instruction(&Instruction::Br(0));
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalGet(out_slot));
+}
+
+/// Emits `__aipo_task_create` for a `task.spawn(f, [a, b])` call, leaving the task
+/// handle (`i32`) on the stack.
+fn emit_spawn_task(
+    func: &mut Function,
+    args: &[HirCallArg],
+    table_indices: &HashMap<String, u32>,
+    create_idx: u32,
+) {
+    let table_idx = match args.first().map(|a| &a.value) {
+        Some(HirExpr::Identifier(name, _)) => {
+            // An async function's table entry is its body: the wrapper spawns, the
+            // body runs inside the task.
+            let body_name = format!("__async_body_{name}");
+            table_indices
+                .get(&body_name)
+                .or_else(|| table_indices.get(name.as_str()))
+                .copied()
+        }
+        _ => None,
+    };
+    let Some(table_idx) = table_idx else {
+        // A dynamic target cannot be spawned by this backend.
+        func.instruction(&Instruction::I32Const(0));
+        return;
+    };
+    // The argument count and values come from the list literal in the second
+    // position.
+    let (mut arg_count, mut arg0, mut arg1) = (0i32, 0i64, 0i64);
+    if let Some(HirExpr::List(items, _)) = args.get(1).map(|a| &a.value) {
+        arg_count = i32::try_from(items.len().min(2)).unwrap_or(2);
+        if let Some(HirExpr::Literal(Literal::Int(raw), _)) = items.first() {
+            arg0 = raw.parse().unwrap_or(0);
+        }
+        if let Some(HirExpr::Literal(Literal::Int(raw), _)) = items.get(1) {
+            arg1 = raw.parse().unwrap_or(0);
+        }
+    }
+    func.instruction(&Instruction::I32Const(table_idx as i32));
+    func.instruction(&Instruction::I32Const(arg_count));
+    func.instruction(&Instruction::I64Const(arg0));
+    func.instruction(&Instruction::I64Const(arg1));
+    func.instruction(&Instruction::Call(create_idx));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6707,6 +8249,181 @@ fn compile_print_arg(
                 call_depth,
                 io,
             )
+        }
+        // `d.get(k)` printed directly: the presence check is what makes `none`
+        // distinguishable from a stored zero, which is why every other use of
+        // `dict.get` is still refused.
+        HirExpr::Call(callee, args, _)
+            if args.len() == 1
+                && matches!(
+                    &**callee,
+                    HirExpr::Dot(receiver, method, _)
+                        if method == "get"
+                            && matches!(
+                                infer_expr_kind(
+                                    receiver,
+                                    locals,
+                                    functions,
+                                    table_indices,
+                                    anon_map
+                                ),
+                                LocalKind::Dict(..)
+                            )
+                ) =>
+        {
+            let HirExpr::Dot(receiver, _, _) = &**callee else {
+                unreachable!("guard checked the callee shape")
+            };
+            let value_kind =
+                match infer_expr_kind(receiver, locals, functions, table_indices, anon_map) {
+                    LocalKind::Dict(_, value) => *value,
+                    _ => LocalKind::Unknown,
+                };
+            let depth = call_depth.min(7);
+            let dict_slot = locals[&format!("__dict_temp_{depth}")].0;
+            let key_slot = locals[&format!("__i64_temp_{depth}")].0;
+            let (lookup_idx, _, _) = functions["__aipo_dict_lookup"];
+            let (has_idx, _, _) = functions["__aipo_dict_has"];
+
+            let r_ty = compile_expr(
+                receiver,
+                func,
+                locals,
+                functions,
+                control_stack,
+                structs,
+                static_strings,
+                table_indices,
+                anon_map,
+                indirect_sigs,
+                alloc_func_idx,
+                async_helpers,
+                struct_depth,
+                call_depth,
+            )?;
+            coerce_type(func, r_ty, WasmType::I32);
+            func.instruction(&Instruction::LocalSet(dict_slot));
+
+            let key_expr = &args[0].value;
+            let key_kind = infer_expr_kind(key_expr, locals, functions, table_indices, anon_map);
+            let k_ty = compile_expr(
+                key_expr,
+                func,
+                locals,
+                functions,
+                control_stack,
+                structs,
+                static_strings,
+                table_indices,
+                anon_map,
+                indirect_sigs,
+                alloc_func_idx,
+                async_helpers,
+                struct_depth,
+                call_depth,
+            )?;
+            if matches!(key_kind, LocalKind::String) {
+                let (string_hash_idx, _, _) = functions["__aipo_string_hash"];
+                coerce_type(func, k_ty, WasmType::I32);
+                func.instruction(&Instruction::Call(string_hash_idx));
+            } else {
+                coerce_type(func, k_ty, WasmType::I64);
+            }
+            func.instruction(&Instruction::LocalSet(key_slot));
+
+            func.instruction(&Instruction::LocalGet(dict_slot));
+            func.instruction(&Instruction::LocalGet(key_slot));
+            func.instruction(&Instruction::Call(has_idx));
+            func.instruction(&Instruction::If(BlockType::Empty));
+            func.instruction(&Instruction::LocalGet(dict_slot));
+            func.instruction(&Instruction::LocalGet(key_slot));
+            func.instruction(&Instruction::Call(lookup_idx));
+            match &value_kind {
+                LocalKind::String => {
+                    func.instruction(&Instruction::I32WrapI64);
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                }
+                LocalKind::Bool => {
+                    func.instruction(&Instruction::I32WrapI64);
+                    func.instruction(&Instruction::Call(io.print_bool_idx));
+                }
+                _ => {
+                    func.instruction(&Instruction::Call(io.print_int_idx));
+                }
+            }
+            func.instruction(&Instruction::Else);
+            func.instruction(&Instruction::I32Const(
+                static_strings.get("none").copied().unwrap_or_default(),
+            ));
+            func.instruction(&Instruction::Call(io.print_str_idx));
+            func.instruction(&Instruction::End);
+            Ok(())
+        }
+        HirExpr::Call(callee, _, _) if indirect_result_is_dynamic(callee, locals, functions) => {
+            let actual_ty = compile_expr(
+                expr,
+                func,
+                locals,
+                functions,
+                control_stack,
+                structs,
+                static_strings,
+                table_indices,
+                anon_map,
+                indirect_sigs,
+                alloc_func_idx,
+                async_helpers,
+                struct_depth,
+                call_depth,
+            )?;
+            // A closure's result kind is not knowable here, so the record's tag
+            // decides how to render it. Everything is staged as `i64` because the
+            // uniform ABI already carries the result that way.
+            let staged = locals[&format!("__i64_temp_{}", call_depth.min(7))].0;
+            let tag = locals[&format!("__dyn_kind_{}", call_depth.min(7))].0;
+            emit_to_abi(func, actual_ty);
+            func.instruction(&Instruction::LocalSet(staged));
+            if expr_may_fail(expr) {
+                emit_failure_check(
+                    func,
+                    control_stack,
+                    async_helpers.fail_globals,
+                    async_helpers.function_return,
+                );
+            }
+            // Tag 3 is `String`, 2 `Float`, 1 `Bool`, and 0 anything numeric.
+            // shortcut: a List/Dict/Struct result from a dynamically-reached
+            // closure still renders as a number; reach it only through a statically
+            // known function until the container rendering takes a runtime element
+            // kind.
+            for (tag_value, is_last) in [(3, false), (2, false), (1, false)] {
+                func.instruction(&Instruction::LocalGet(tag));
+                func.instruction(&Instruction::I32Const(tag_value));
+                func.instruction(&Instruction::I32Eq);
+                func.instruction(&Instruction::If(BlockType::Empty));
+                func.instruction(&Instruction::LocalGet(staged));
+                match tag_value {
+                    3 | 1 => {
+                        func.instruction(&Instruction::I32WrapI64);
+                    }
+                    _ => {
+                        func.instruction(&Instruction::F64ReinterpretI64);
+                    }
+                }
+                match tag_value {
+                    3 => func.instruction(&Instruction::Call(io.print_str_idx)),
+                    2 => func.instruction(&Instruction::Call(io.print_float_idx)),
+                    _ => func.instruction(&Instruction::Call(io.print_bool_idx)),
+                };
+                let _ = is_last;
+                func.instruction(&Instruction::Else);
+            }
+            func.instruction(&Instruction::LocalGet(staged));
+            func.instruction(&Instruction::Call(io.print_int_idx));
+            for _ in 0..3 {
+                func.instruction(&Instruction::End);
+            }
+            Ok(())
         }
         _ => {
             let actual_ty = compile_expr(
@@ -7151,11 +8868,28 @@ fn compile_expr(
             }
         },
         HirExpr::Identifier(name, span) => {
-            if let Some(&(idx, ty, _)) = locals.get(name) {
-                func.instruction(&Instruction::LocalGet(idx));
-                Ok(ty)
+            if let Some(&(idx, ty, ref kind)) = locals.get(name) {
+                if let LocalKind::Cell(value_ty, _) = kind {
+                    func.instruction(&Instruction::LocalGet(idx));
+                    emit_mem_load(func, *value_ty);
+                    Ok(*value_ty)
+                } else {
+                    func.instruction(&Instruction::LocalGet(idx));
+                    Ok(ty)
+                }
             } else if let Some(&table_idx) = table_indices.get(name) {
-                func.instruction(&Instruction::I32Const(table_idx as i32));
+                // A named function used as a value is a record too: the same type
+                // `fn` expressions produce, with no environment.
+                emit_closure_record(
+                    func,
+                    alloc_func_idx,
+                    table_idx,
+                    &[],
+                    false,
+                    locals[&format!("__env_new_{}", call_depth.min(7))].0,
+                    locals[&format!("__rec_new_{}", call_depth.min(7))].0,
+                    kind_tag(functions.return_kinds.get(name)),
+                );
                 Ok(WasmType::I32)
             } else if functions.contains_key(name) {
                 func.instruction(&Instruction::I32Const(0));
@@ -7176,46 +8910,57 @@ fn compile_expr(
             }
         }
         HirExpr::Fn(func_expr) => {
-            // An anonymous function compiles into its own top-level frame, so it can
-            // only read module bindings. Naming an enclosing local there reads a slot
-            // that frame does not have and silently yields `none`/`0`; refusing is the
-            // only answer that keeps this backend honest.
-            let mut own: HashSet<String> =
-                func_expr.params.iter().map(|p| p.name.clone()).collect();
-            own.extend(func_expr.body.iter().filter_map(|stmt| match stmt {
-                HirStmt::Let(name, ..) | HirStmt::Var(name, ..) => Some(name.clone()),
-                _ => None,
-            }));
-            let free = free_names_in_body(&func_expr.body);
-            if let Some(captured) = free.iter().find(|name| {
-                !own.contains(*name)
-                    && !functions.module_globals.contains_key(*name)
-                    && !functions.symbols.contains_key(*name)
-                    && locals.contains_key(*name)
-            }) {
+            // A closure value is a record: the table entry to call and the
+            // environment of shared cells its body reads.
+            let Some(anon_name) = anon_map.get(&func_expr.span).cloned() else {
                 return Err(WasmCompileError::UnsupportedExpr {
-                    message: format!(
-                        "closure captures `{captured}` from the enclosing frame; use --engine=vm"
-                    ),
-                    span: func_expr.span,
-                });
-            }
-            if let Some(anon_name) = anon_map.get(&func_expr.span) {
-                if let Some(&table_idx) = table_indices.get(anon_name) {
-                    func.instruction(&Instruction::I32Const(table_idx as i32));
-                    Ok(WasmType::I32)
-                } else {
-                    Err(WasmCompileError::UnsupportedExpr {
-                        message: format!("anonymous function `{anon_name}` missing from table"),
-                        span: func_expr.span,
-                    })
-                }
-            } else {
-                Err(WasmCompileError::UnsupportedExpr {
                     message: "unregistered anonymous function".into(),
                     span: func_expr.span,
-                })
+                });
+            };
+            let Some(&table_idx) = table_indices.get(&anon_name) else {
+                return Err(WasmCompileError::UnsupportedExpr {
+                    message: format!("anonymous function `{anon_name}` missing from table"),
+                    span: func_expr.span,
+                });
+            };
+            let body_name = if func_expr.is_async {
+                format!("__async_body_{anon_name}")
+            } else {
+                anon_name.clone()
+            };
+            let captures = functions
+                .captures
+                .get(&body_name)
+                .cloned()
+                .unwrap_or_default();
+            let mut cell_slots = Vec::with_capacity(captures.len());
+            for (name, _, _) in &captures {
+                match locals.get(name) {
+                    Some(&(slot, _, LocalKind::Cell(..))) => cell_slots.push(slot),
+                    _ => {
+                        return Err(WasmCompileError::UnsupportedExpr {
+                            message: format!(
+                                "closure `{anon_name}` captures `{name}`, which this frame \
+                                 does not hold in a shared cell; use --engine=vm"
+                            ),
+                            span: func_expr.span,
+                        });
+                    }
+                }
             }
+            let depth = call_depth.min(7);
+            emit_closure_record(
+                func,
+                alloc_func_idx,
+                table_idx,
+                &cell_slots,
+                false,
+                locals[&format!("__env_new_{depth}")].0,
+                locals[&format!("__rec_new_{depth}")].0,
+                kind_tag(functions.return_kinds.get(&body_name)),
+            );
+            Ok(WasmType::I32)
         }
         HirExpr::Unary(op, inner, span) => {
             let inner_ty = compile_expr(
@@ -9306,10 +11051,12 @@ fn compile_expr(
                 && mod_name == "task"
                 && !locals.contains_key(mod_name)
             {
-                // `task.all`/`task.race` consume their argument list below, so it is
-                // not discarded here.
-                let handles_args =
-                    matches!(method_name.as_str(), "all" | "race") && !args.is_empty();
+                // Every member below reads its arguments itself; only a call whose
+                // arguments have no runtime meaning discards them here.
+                let handles_args = matches!(
+                    method_name.as_str(),
+                    "all" | "race" | "spawn" | "timeout" | "sleep" | "cancel"
+                );
                 if !handles_args {
                     for a in args {
                         let at = compile_expr(
@@ -9341,19 +11088,138 @@ fn compile_expr(
                         func.instruction(&Instruction::Drop);
                     }
                 }
-                let returns_list = matches!(method_name.as_str(), "all" | "race");
+                // `task.sleep(n)` advances the virtual clock by `n` ticks and yields
+                // nothing observable.
+                if method_name == "sleep" && args.len() == 1 {
+                    let at = compile_expr(
+                        &args[0].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, at, WasmType::I64);
+                    let (sleep_idx, _, _) = functions["__aipo_task_sleep"];
+                    func.instruction(&Instruction::Call(sleep_idx));
+                    return Ok(WasmType::I64);
+                }
+                // `task.cancel(t)` marks the task cancelled without waiting for it.
+                if method_name == "cancel" && args.len() == 1 {
+                    let at = compile_expr(
+                        &args[0].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, at, WasmType::I32);
+                    let (cancel_idx, _, _) = functions["__aipo_task_cancel"];
+                    func.instruction(&Instruction::Call(cancel_idx));
+                    return Ok(WasmType::I64);
+                }
+                // `task.group()` opens a structured scope: the members spawned on it
+                // are kept in a list, which `wait` joins in spawn order.
                 if method_name == "group" {
+                    let (list_new_idx, _, _) = functions["__aipo_list_new"];
                     func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::Call(list_new_idx));
                     return Ok(WasmType::I32);
                 }
-                if returns_list {
-                    // `task.all`/`task.race` drive every task in the argument list and
-                    // collect the values, so the result is a List of what each returned.
+                // `task.timeout(task, ticks)` yields the value when the body finishes
+                // within the deadline and raises `Failure("timeout")` otherwise. The
+                // body's elapsed virtual time is what the deadline is compared to.
+                if method_name == "timeout" && args.len() == 2 {
+                    let task_ty = compile_expr(
+                        &args[0].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, task_ty, WasmType::I32);
+                    let task_slot = locals[&format!("__call_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::LocalSet(task_slot));
+                    let ticks_ty = compile_expr(
+                        &args[1].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, ticks_ty, WasmType::I64);
+                    let deadline_slot = locals["__race_ticks"].0;
+                    func.instruction(&Instruction::LocalSet(deadline_slot));
+                    func.instruction(&Instruction::LocalGet(task_slot));
+                    func.instruction(&Instruction::Call(async_helpers.await_idx));
+                    let value_slot = locals["__race_best"].0;
+                    func.instruction(&Instruction::LocalSet(value_slot));
+                    // elapsed > deadline -> raise the failure, keeping the zero the
+                    // failure path already yields.
+                    func.instruction(&Instruction::LocalGet(task_slot));
+                    func.instruction(&Instruction::I64Load(MemArg {
+                        offset: 48,
+                        align: 3,
+                        memory_index: 0,
+                    }));
+                    func.instruction(&Instruction::LocalGet(deadline_slot));
+                    func.instruction(&Instruction::I64GtS);
+                    func.instruction(&Instruction::If(BlockType::Empty));
+                    func.instruction(&Instruction::I32Const(
+                        static_strings.get("timeout").copied().unwrap_or_default(),
+                    ));
+                    func.instruction(&Instruction::GlobalSet(
+                        async_helpers.fail_globals.message_idx,
+                    ));
+                    func.instruction(&Instruction::I32Const(1));
+                    func.instruction(&Instruction::GlobalSet(
+                        async_helpers.fail_globals.status_idx,
+                    ));
+                    func.instruction(&Instruction::End);
+                    func.instruction(&Instruction::LocalGet(value_slot));
+                    return Ok(WasmType::I64);
+                }
+                if method_name == "race" {
+                    // `race` answers the value of the member that finished first, which
+                    // the driven body's elapsed virtual time decides.
                     if args.len() == 1 {
-                        let (list_new_idx, _, _) = functions["__aipo_list_new"];
                         let (list_len_idx, _, _) = functions["__aipo_list_len"];
                         let (list_get_idx, _, _) = functions["__aipo_list_get"];
-                        let (list_add_idx, _, _) = functions["__aipo_list_add"];
                         let tasks_ty = compile_expr(
                             &args[0].value,
                             func,
@@ -9373,15 +11239,16 @@ fn compile_expr(
                         coerce_type(func, tasks_ty, WasmType::I32);
                         let tasks_slot = locals[&format!("__call_temp_{}", call_depth.min(7))].0;
                         func.instruction(&Instruction::LocalSet(tasks_slot));
-                        func.instruction(&Instruction::I32Const(0));
-                        func.instruction(&Instruction::Call(list_new_idx));
-                        let out_slot = locals[&format!("__list_temp_{}", struct_depth.min(7))].0;
-                        func.instruction(&Instruction::LocalSet(out_slot));
                         let idx_slot = locals[&format!("__i64_temp_{}", call_depth.min(7))].0;
                         let len_slot = locals[&format!("__i64_temp_{}", (call_depth + 1).min(7))].0;
-                        func.instruction(&Instruction::I32Const(0));
-                        func.instruction(&Instruction::I64ExtendI32U);
+                        let best_slot = locals["__race_best"].0;
+                        let best_ticks_slot = locals["__race_ticks"].0;
+                        func.instruction(&Instruction::I64Const(0));
                         func.instruction(&Instruction::LocalSet(idx_slot));
+                        func.instruction(&Instruction::I64Const(i64::MAX));
+                        func.instruction(&Instruction::LocalSet(best_ticks_slot));
+                        func.instruction(&Instruction::I64Const(0));
+                        func.instruction(&Instruction::LocalSet(best_slot));
                         func.instruction(&Instruction::LocalGet(tasks_slot));
                         func.instruction(&Instruction::Call(list_len_idx));
                         func.instruction(&Instruction::LocalSet(len_slot));
@@ -9391,15 +11258,37 @@ fn compile_expr(
                         func.instruction(&Instruction::LocalGet(len_slot));
                         func.instruction(&Instruction::I64GeS);
                         func.instruction(&Instruction::BrIf(1));
-                        func.instruction(&Instruction::LocalGet(out_slot));
                         func.instruction(&Instruction::LocalGet(tasks_slot));
                         func.instruction(&Instruction::LocalGet(idx_slot));
                         func.instruction(&Instruction::I32WrapI64);
                         func.instruction(&Instruction::Call(list_get_idx));
                         func.instruction(&Instruction::I32WrapI64);
+                        let member_slot = locals[&format!("__index_value_{}", call_depth.min(7))].0;
+                        func.instruction(&Instruction::LocalTee(member_slot));
                         func.instruction(&Instruction::Call(async_helpers.await_idx));
-                        func.instruction(&Instruction::Call(list_add_idx));
-                        func.instruction(&Instruction::Drop);
+                        func.instruction(&Instruction::LocalSet(locals["__race_value"].0));
+                        // The list holds handles; read the member back for its elapsed
+                        // time and keep the result of the earliest one.
+                        func.instruction(&Instruction::LocalGet(tasks_slot));
+                        func.instruction(&Instruction::LocalGet(idx_slot));
+                        func.instruction(&Instruction::I32WrapI64);
+                        func.instruction(&Instruction::Call(list_get_idx));
+                        func.instruction(&Instruction::I32WrapI64);
+                        func.instruction(&Instruction::I64Load(MemArg {
+                            offset: 48,
+                            align: 3,
+                            memory_index: 0,
+                        }));
+                        func.instruction(&Instruction::LocalSet(locals["__race_elapsed"].0));
+                        func.instruction(&Instruction::LocalGet(locals["__race_elapsed"].0));
+                        func.instruction(&Instruction::LocalGet(best_ticks_slot));
+                        func.instruction(&Instruction::I64LtS);
+                        func.instruction(&Instruction::If(BlockType::Empty));
+                        func.instruction(&Instruction::LocalGet(locals["__race_value"].0));
+                        func.instruction(&Instruction::LocalSet(best_slot));
+                        func.instruction(&Instruction::LocalGet(locals["__race_elapsed"].0));
+                        func.instruction(&Instruction::LocalSet(best_ticks_slot));
+                        func.instruction(&Instruction::End);
                         func.instruction(&Instruction::LocalGet(idx_slot));
                         func.instruction(&Instruction::I64Const(1));
                         func.instruction(&Instruction::I64Add);
@@ -9407,57 +11296,56 @@ fn compile_expr(
                         func.instruction(&Instruction::Br(0));
                         func.instruction(&Instruction::End);
                         func.instruction(&Instruction::End);
-                        func.instruction(&Instruction::LocalGet(out_slot));
-                        return Ok(WasmType::I32);
+                        func.instruction(&Instruction::LocalGet(best_slot));
+                        return Ok(WasmType::I64);
                     }
-                    let (list_new_idx, _, _) = functions["__aipo_list_new"];
-                    func.instruction(&Instruction::I32Const(0));
-                    func.instruction(&Instruction::Call(list_new_idx));
+                    return Ok(WasmType::I64);
+                }
+                if method_name == "all" {
+                    // `task.all` drives every task in the argument list in the order it
+                    // was given and collects the values, so a List results.
+                    let tasks_ty = if args.len() == 1 {
+                        let tasks_ty = compile_expr(
+                            &args[0].value,
+                            func,
+                            locals,
+                            functions,
+                            control_stack,
+                            structs,
+                            static_strings,
+                            table_indices,
+                            anon_map,
+                            indirect_sigs,
+                            alloc_func_idx,
+                            async_helpers,
+                            struct_depth,
+                            call_depth,
+                        )?;
+                        coerce_type(func, tasks_ty, WasmType::I32);
+                        tasks_ty
+                    } else {
+                        let (list_new_idx, _, _) = functions["__aipo_list_new"];
+                        func.instruction(&Instruction::I32Const(0));
+                        func.instruction(&Instruction::Call(list_new_idx));
+                        WasmType::I32
+                    };
+                    let tasks_slot = locals["__join_out"].0;
+                    // `coerce_type` above may have left the handle as the list it is.
+                    let _ = tasks_ty;
+                    func.instruction(&Instruction::LocalSet(tasks_slot));
+                    emit_task_join_list(
+                        func,
+                        tasks_slot,
+                        locals,
+                        functions,
+                        async_helpers.await_idx,
+                        call_depth,
+                    );
                     return Ok(WasmType::I32);
                 }
-                if matches!(method_name.as_str(), "spawn") {
-                    // `task.spawn(f, [a, b])` starts the task eagerly. The function's
-                    // table index and up to two of its arguments travel as the task
-                    // body's payload, which is what `__aipo_task_create` stores.
-                    let (callee_name, table_idx) = match args.first().map(|a| &a.value) {
-                        Some(HirExpr::Identifier(name, _)) => {
-                            // An async function's table entry is its body: the wrapper
-                            // spawns, the body runs inside the task.
-                            let body_name = format!("__async_body_{name}");
-                            match table_indices
-                                .get(&body_name)
-                                .or_else(|| table_indices.get(name.as_str()))
-                            {
-                                Some(&index) => (Some(name.clone()), Some(index)),
-                                None => (Some(name.clone()), None),
-                            }
-                        }
-                        _ => (None, None),
-                    };
-                    let Some(table_idx) = table_idx else {
-                        // A dynamic target cannot be spawned by this backend.
-                        func.instruction(&Instruction::I32Const(0));
-                        return Ok(WasmType::I32);
-                    };
-                    let _ = callee_name;
-                    // The argument count and values come from the list literal in the
-                    // second position.
-                    let (mut arg_count, mut arg0, mut arg1) = (0i32, 0i64, 0i64);
-                    if let Some(HirExpr::List(items, _)) = args.get(1).map(|a| &a.value) {
-                        arg_count = i32::try_from(items.len().min(2)).unwrap_or(2);
-                        if let Some(HirExpr::Literal(Literal::Int(raw), _)) = items.first() {
-                            arg0 = raw.parse().unwrap_or(0);
-                        }
-                        if let Some(HirExpr::Literal(Literal::Int(raw), _)) = items.get(1) {
-                            arg1 = raw.parse().unwrap_or(0);
-                        }
-                    }
-                    func.instruction(&Instruction::I32Const(table_idx as i32));
-                    func.instruction(&Instruction::I32Const(arg_count));
-                    func.instruction(&Instruction::I64Const(arg0));
-                    func.instruction(&Instruction::I64Const(arg1));
+                if method_name == "spawn" {
                     let (create_idx, _, _) = functions["__aipo_task_create"];
-                    func.instruction(&Instruction::Call(create_idx));
+                    emit_spawn_task(func, args, table_indices, create_idx);
                     return Ok(WasmType::I32);
                 }
                 // sleep, cancel, timeout -> i64/none
@@ -9467,22 +11355,52 @@ fn compile_expr(
 
             // Case 0.44: `time.<fn>(...)` module calls.
             //
-            // `time.now()`/`time.monotonic()` are host capabilities, and a Wasm
-            // module has no clock to read. Returning 0.0 made `> 0.0` false and
-            // made `total_seconds()` fall through to an indirect call that trapped
-            // with "uninitialized element". Refusing is the documented boundary:
-            // the CLI profile installs a clock, the Wasm target does not.
-            if let HirExpr::Dot(base, _method_name, _) = &**callee
+            // `time.now()`/`time.monotonic()` read the host clock through two
+            // imports. The value is `f64` seconds, which is what `total_seconds()`
+            // hands back; a program that never reads the clock imports nothing.
+            if let HirExpr::Dot(base, method_name, _) = &**callee
                 && let HirExpr::Identifier(mod_name, _) = &**base
                 && mod_name == "time"
                 && !locals.contains_key(mod_name)
             {
-                return Err(WasmCompileError::UnsupportedExpr {
-                    message: "`time` reads a host clock, which the WebAssembly target \
-                              does not install"
-                        .into(),
-                    span: *span,
-                });
+                let Some(clock) = async_helpers.host_clock else {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: "`time` call in a module compiled without the clock import".into(),
+                        span: *span,
+                    });
+                };
+                let import_idx = match method_name.as_str() {
+                    "now" => clock.now_idx,
+                    "monotonic" => clock.monotonic_idx,
+                    other => {
+                        return Err(WasmCompileError::UnsupportedExpr {
+                            message: format!("unknown `time` member `{other}`"),
+                            span: *span,
+                        });
+                    }
+                };
+                for arg in args {
+                    let at = compile_expr(
+                        &arg.value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    let _ = at;
+                    func.instruction(&Instruction::Drop);
+                }
+                func.instruction(&Instruction::Call(import_idx));
+                return Ok(WasmType::F64);
             }
 
             // Case 0.44b: `time.<fn>(...)` module calls (approximated).
@@ -9577,26 +11495,33 @@ fn compile_expr(
                 }
             }
 
-            // Case 0.7: Zero-arg `.len()` method call on a collection or string.
+            // Case 0.7: Zero-arg method call that binds a member the property path
+            // already resolves.
+            //
             // In Aipo `l.len()` binds the same `len` member the property path
             // resolves, so compiling the callee as a property and then emitting
             // `call_indirect` on the length would invoke garbage (or recurse
-            // into table entry 0 for an empty list). Compile it as the property.
+            // into table entry 0 for an empty list). `time.now()` is an `f64`
+            // already, so `total_seconds()` is that same value. Compile both as
+            // the property; a struct receiver keeps its own method.
             if let HirExpr::Dot(receiver, method_name, dot_span) = &**callee
-                && method_name == "len"
                 && args.is_empty()
             {
                 let receiver_kind =
                     infer_expr_kind(receiver, locals, functions, table_indices, anon_map);
-                if matches!(
-                    receiver_kind,
-                    LocalKind::List(_)
-                        | LocalKind::Dict(..)
-                        | LocalKind::Range
-                        | LocalKind::String
-                        | LocalKind::Bytes
-                ) {
-                    let prop = HirExpr::Dot(receiver.clone(), "len".to_string(), *dot_span);
+                let is_member = method_name == "len"
+                    && matches!(
+                        receiver_kind,
+                        LocalKind::List(_)
+                            | LocalKind::Dict(..)
+                            | LocalKind::Range
+                            | LocalKind::String
+                            | LocalKind::Bytes
+                    );
+                let is_clock = method_name == "total_seconds"
+                    && !matches!(receiver_kind, LocalKind::Struct(_) | LocalKind::Fn(_));
+                if is_member || is_clock {
+                    let prop = HirExpr::Dot(receiver.clone(), method_name.clone(), *dot_span);
                     return compile_expr(
                         &prop,
                         func,
@@ -9683,6 +11608,59 @@ fn compile_expr(
                         call_depth,
                     );
                 }
+            }
+
+            // Case 0.75: `group.spawn(...)` / `group.wait()` on a `task.group()`.
+            //
+            // A group is the list of the tasks spawned on it: `spawn` appends a new
+            // task handle and `wait` joins every member in spawn order.
+            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+                && matches!(method_name.as_str(), "spawn" | "wait")
+                && matches!(
+                    infer_expr_kind(receiver, locals, functions, table_indices, anon_map),
+                    LocalKind::List(_)
+                )
+            {
+                let list_ty = compile_expr(
+                    receiver,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, list_ty, WasmType::I32);
+                let group_slot = locals["__join_out"].0;
+                func.instruction(&Instruction::LocalSet(group_slot));
+                if method_name == "spawn" {
+                    let (list_add_idx, _, _) = functions["__aipo_list_add"];
+                    let (create_idx, _, _) = functions["__aipo_task_create"];
+                    func.instruction(&Instruction::LocalGet(group_slot));
+                    emit_spawn_task(func, args, table_indices, create_idx);
+                    // The list stores every element as `i64`.
+                    func.instruction(&Instruction::I64ExtendI32U);
+                    func.instruction(&Instruction::Call(list_add_idx));
+                    func.instruction(&Instruction::Drop);
+                    func.instruction(&Instruction::I32Const(0));
+                    return Ok(WasmType::I32);
+                }
+                emit_task_join_list(
+                    func,
+                    group_slot,
+                    locals,
+                    functions,
+                    async_helpers.await_idx,
+                    call_depth,
+                );
+                return Ok(WasmType::I32);
             }
 
             // Case 0.8: List `.add(...)` dynamic append
@@ -11378,16 +13356,49 @@ fn compile_expr(
             coerce_type(func, callee_ty, WasmType::I32);
             func.instruction(&Instruction::LocalSet(call_temp));
 
+            // Install the callee's environment, keeping the caller's for after the
+            // call. A raw table index never reaches here: every function value is a
+            // record, so offset 4 is always the environment.
+            let depth = call_depth.min(7);
+            let env_save = locals[&format!("__env_save_{depth}")].0;
+            func.instruction(&Instruction::GlobalGet(async_helpers.env_global));
+            func.instruction(&Instruction::LocalSet(env_save));
+            func.instruction(&Instruction::LocalGet(call_temp));
+            func.instruction(&Instruction::I32Load(MemArg {
+                offset: 4,
+                align: 2,
+                memory_index: 0,
+            }));
+            func.instruction(&Instruction::GlobalSet(async_helpers.env_global));
+
             // Determine target signature
             let mut return_after_indirect: Option<(u32, Vec<WasmType>, Option<WasmType>)> = None;
-            let (type_idx, expected_params, ret_ty) =
+            // The callee is a value whose signature this frame cannot see, so the
+            // result's real kind is only in the record. It is read after the call.
+            let result_kind_unknown = indirect_result_is_dynamic(callee, locals, functions);
+            let (_type_idx, expected_params, ret_ty) =
                 if let HirExpr::Identifier(name, _) = &**callee {
                     if let Some((_, _, LocalKind::Fn(t_idx))) = locals.get(name) {
                         let fn_sig = &functions
                             .values()
-                            .find(|(_, idx, _)| idx == t_idx)
+                            .find(|(_, type_idx, _)| type_idx == t_idx)
                             .unwrap()
                             .2;
+                        (
+                            *t_idx,
+                            fn_sig.params.clone(),
+                            fn_sig.results.first().copied(),
+                        )
+                    } else if let Some((_, t_idx, fn_sig)) = functions
+                        .module_globals
+                        .get(name)
+                        .and_then(|(_, _, kind)| match kind {
+                            LocalKind::Fn(t_idx) => functions
+                                .values()
+                                .find(|(_, type_idx, _)| type_idx == t_idx),
+                            _ => None,
+                        })
+                    {
                         (
                             *t_idx,
                             fn_sig.params.clone(),
@@ -11444,12 +13455,10 @@ fn compile_expr(
                     }
                 };
 
-            // Evaluate arguments onto stack
-            for (arg, expected_ty) in args.iter().zip(
-                expected_params
-                    .iter()
-                    .chain(std::iter::repeat(&WasmType::I64)),
-            ) {
+            // Arguments cross the boundary in the uniform ABI, where the table
+            // entry narrows them back to the callee's representation.
+            let _ = expected_params;
+            for arg in args {
                 let actual_ty = compile_expr(
                     &arg.value,
                     func,
@@ -11466,16 +13475,40 @@ fn compile_expr(
                     struct_depth,
                     call_depth + 1,
                 )?;
-                coerce_type(func, actual_ty, *expected_ty);
+                emit_to_abi(func, actual_ty);
             }
 
             // Push table index and emit CallIndirect
             func.instruction(&Instruction::LocalGet(call_temp));
+            func.instruction(&Instruction::I32Load(MemArg {
+                offset: 0,
+                align: 2,
+                memory_index: 0,
+            }));
             func.instruction(&Instruction::CallIndirect {
-                type_index: type_idx,
+                type_index: indirect_sigs[&args.len()],
                 table_index: 0,
             });
-            Ok(ret_ty.unwrap_or(WasmType::I64))
+            let result_ty = ret_ty.unwrap_or(WasmType::I64);
+            // The entry answers on the uniform ABI, so staging is always `i64`; the
+            // narrowing to the expected type happens after the environment is back.
+            let ret_slot = locals[&format!("__env_ret_i64_{depth}")].0;
+            func.instruction(&Instruction::LocalSet(ret_slot));
+            func.instruction(&Instruction::LocalGet(env_save));
+            func.instruction(&Instruction::GlobalSet(async_helpers.env_global));
+            func.instruction(&Instruction::LocalGet(ret_slot));
+            emit_from_abi(func, result_ty);
+            if result_kind_unknown {
+                let dyn_slot = locals[&format!("__dyn_kind_{depth}")].0;
+                func.instruction(&Instruction::LocalGet(call_temp));
+                func.instruction(&Instruction::I32Load(MemArg {
+                    offset: 8,
+                    align: 2,
+                    memory_index: 0,
+                }));
+                func.instruction(&Instruction::LocalSet(dyn_slot));
+            }
+            Ok(result_ty)
         }
         HirExpr::Dict(entries, _span) => {
             let (dict_new_idx, _, _) = functions["__aipo_dict_new"];
@@ -12131,6 +14164,7 @@ fn compile_expr(
                         call_depth,
                     )?;
                     coerce_type(func, r_ty, WasmType::I32);
+                    func.instruction(&Instruction::Drop);
                     let (list_new_idx, _, _) = functions["__aipo_list_new"];
                     func.instruction(&Instruction::I32Const(0));
                     func.instruction(&Instruction::Call(list_new_idx));
@@ -12150,18 +14184,38 @@ fn compile_expr(
             // Both branches store through an i64 scratch local and agree on an
             // i64 result on the stack, so the `if` type-checks regardless of
             // which branch runs.
-            let result_ty = infer_expr_type(left, locals, functions, structs, table_indices)?;
+            let l_result_ty = infer_expr_type(left, locals, functions, structs, table_indices)?;
+            let r_result_ty = infer_expr_type(right, locals, functions, structs, table_indices)?;
             // `or_else` is dynamically typed: canon lets `Int or_else String`
             // yield either. Wasm has one static type per expression, so a
-            // heterogeneous fallback cannot be represented without boxing.
-            // Refusing is honest; picking a side silently printed the string
-            // pointer as a number.
-            if infer_expr_type(right, locals, functions, structs, table_indices)? != result_ty {
-                return Err(WasmCompileError::UnsupportedExpr {
-                    message: "`or_else` with operands of different types".into(),
-                    span: *span,
-                });
-            }
+            // heterogeneous fallback would need boxing.
+            //
+            // One kind of difference is not ambiguous, though: a primary whose
+            // kind cannot be resolved (`task.timeout(...)`, a call whose return
+            // kind is unknown) is tracked as `i64`, while the fallback carries
+            // the real kind. Taking the *unresolved* side's type would print a
+            // String handle as a pointer (`1056`), which is how
+            // `parse_age(x) or_else "fallback"` first broke. The resolved side
+            // wins there; two resolved, conflicting kinds stay a refusal.
+            let result_ty = if l_result_ty == r_result_ty {
+                l_result_ty
+            } else {
+                let l_kind = infer_expr_kind(left, locals, functions, table_indices, anon_map);
+                let r_kind = infer_expr_kind(right, locals, functions, table_indices, anon_map);
+                match (
+                    matches!(l_kind, LocalKind::Unknown),
+                    matches!(r_kind, LocalKind::Unknown),
+                ) {
+                    (true, false) => r_result_ty,
+                    (false, true) => l_result_ty,
+                    _ => {
+                        return Err(WasmCompileError::UnsupportedExpr {
+                            message: "`or_else` with operands of different types".into(),
+                            span: *span,
+                        });
+                    }
+                }
+            };
             let fg = async_helpers.fail_globals;
             // Staging slot for the primary value. Indexed by call nesting, which
             // bounds how deeply `or_else` can appear inside itself; using a
@@ -12494,6 +14548,9 @@ fn compile_expr(
                     call_depth,
                 )?;
                 coerce_type(func, t_ty, WasmType::I32);
+                let container_slot = locals[&format!("__index_container_{}", call_depth.min(7))].0;
+                let index_slot = locals[&format!("__index_value_{}", call_depth.min(7))].0;
+                func.instruction(&Instruction::LocalSet(container_slot));
                 let i_ty = compile_expr(
                     index,
                     func,
@@ -12508,9 +14565,15 @@ fn compile_expr(
                     alloc_func_idx,
                     async_helpers,
                     struct_depth,
-                    call_depth,
+                    call_depth + 1,
                 )?;
                 coerce_type(func, i_ty, WasmType::I32);
+                func.instruction(&Instruction::LocalSet(index_slot));
+                let (bytes_len_idx, _, _) = functions["__aipo_bytes_len"];
+                emit_positional_index(func, container_slot, index_slot, bytes_len_idx);
+                func.instruction(&Instruction::LocalSet(index_slot));
+                func.instruction(&Instruction::LocalGet(container_slot));
+                func.instruction(&Instruction::LocalGet(index_slot));
                 let (bytes_get_idx, _, _) = functions["__aipo_bytes_get"];
                 func.instruction(&Instruction::Call(bytes_get_idx));
                 return Ok(WasmType::I64);
@@ -12589,6 +14652,10 @@ fn compile_expr(
                     func.instruction(&Instruction::Call(str_slice_idx));
                 } else {
                     let (str_char_idx, _, _) = functions["__aipo_str_char"];
+                    let container_slot =
+                        locals[&format!("__index_container_{}", call_depth.min(7))].0;
+                    let index_slot = locals[&format!("__index_value_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::LocalSet(container_slot));
                     let i_ty = compile_expr(
                         index,
                         func,
@@ -12603,9 +14670,15 @@ fn compile_expr(
                         alloc_func_idx,
                         async_helpers,
                         struct_depth,
-                        call_depth,
+                        call_depth + 1,
                     )?;
                     coerce_type(func, i_ty, WasmType::I32);
+                    func.instruction(&Instruction::LocalSet(index_slot));
+                    let (str_len_idx, _, _) = functions["__aipo_str_len"];
+                    emit_positional_index(func, container_slot, index_slot, str_len_idx);
+                    func.instruction(&Instruction::LocalSet(index_slot));
+                    func.instruction(&Instruction::LocalGet(container_slot));
+                    func.instruction(&Instruction::LocalGet(index_slot));
                     func.instruction(&Instruction::Call(str_char_idx));
                 }
                 let _ = is_range;
@@ -12706,6 +14779,9 @@ fn compile_expr(
                 call_depth,
             )?;
             coerce_type(func, t_ty, WasmType::I32);
+            let container_slot = locals[&format!("__index_container_{}", call_depth.min(7))].0;
+            let index_slot = locals[&format!("__index_value_{}", call_depth.min(7))].0;
+            func.instruction(&Instruction::LocalSet(container_slot));
             let i_ty = compile_expr(
                 index,
                 func,
@@ -12720,9 +14796,15 @@ fn compile_expr(
                 alloc_func_idx,
                 async_helpers,
                 struct_depth,
-                call_depth,
+                call_depth + 1,
             )?;
             coerce_type(func, i_ty, WasmType::I32);
+            func.instruction(&Instruction::LocalSet(index_slot));
+            let (list_len_idx, _, _) = functions["__aipo_list_len"];
+            emit_positional_index(func, container_slot, index_slot, list_len_idx);
+            func.instruction(&Instruction::LocalSet(index_slot));
+            func.instruction(&Instruction::LocalGet(container_slot));
+            func.instruction(&Instruction::LocalGet(index_slot));
             let (list_get_idx, _, _) = functions["__aipo_list_get"];
             func.instruction(&Instruction::Call(list_get_idx));
             // An element keeps its own representation. A list of dictionaries stores
@@ -13216,6 +15298,63 @@ fn coerce_to_bool(func: &mut Function, ty: WasmType) {
 }
 
 /// Coerces a value on top of the Wasm stack from `from` type to `to` type.
+/// Widens a value to the uniform closure ABI, which carries every argument and
+/// result as `i64`.
+///
+/// An `f64` travels as its bit pattern: converting it numerically would round a
+/// fractional argument on the way in and again on the way out.
+fn emit_to_abi(func: &mut Function, from: WasmType) {
+    match from {
+        WasmType::I32 => {
+            func.instruction(&Instruction::I64ExtendI32U);
+        }
+        WasmType::F64 => {
+            func.instruction(&Instruction::I64ReinterpretF64);
+        }
+        WasmType::I64 => {}
+    }
+}
+
+/// Narrows a uniform-ABI `i64` back to a value's own representation.
+fn emit_from_abi(func: &mut Function, to: WasmType) {
+    match to {
+        WasmType::I32 => {
+            func.instruction(&Instruction::I32WrapI64);
+        }
+        WasmType::F64 => {
+            func.instruction(&Instruction::F64ReinterpretI64);
+        }
+        WasmType::I64 => {}
+    }
+}
+
+/// Builds the uniform-ABI entry the function table holds for `target`.
+///
+/// The table is shared by closures, list callbacks and task bodies, and every
+/// caller reads it through the `(i64, ...) -> i64` signature. Narrowing and
+/// widening happen here, once, so a call site never has to know the callee's
+/// real representation.
+fn build_uniform_adapter_function(
+    target: u32,
+    param_types: &[WasmType],
+    return_type: Option<WasmType>,
+) -> Function {
+    let mut func = Function::new([]);
+    for (index, ty) in param_types.iter().enumerate() {
+        func.instruction(&Instruction::LocalGet(index as u32));
+        emit_from_abi(&mut func, *ty);
+    }
+    func.instruction(&Instruction::Call(target));
+    match return_type {
+        Some(ty) => emit_to_abi(&mut func, ty),
+        None => {
+            func.instruction(&Instruction::I64Const(0));
+        }
+    };
+    func.instruction(&Instruction::End);
+    func
+}
+
 fn coerce_type(func: &mut Function, from: WasmType, to: WasmType) {
     if from == to {
         return;

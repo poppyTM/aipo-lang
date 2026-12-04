@@ -75,8 +75,9 @@ pub(super) fn build_task_create_function(alloc_func_idx: u32) -> Function {
     // 1 local: local 4 (task_ptr: i32)
     let mut func = Function::new([(1, ValType::I32)]);
 
-    // task_ptr = alloc(48)
-    func.instruction(&Instruction::I32Const(48));
+    // task_ptr = alloc(56); the last eight bytes hold the elapsed virtual time
+    // the body consumed, which is what `task.race`/`task.timeout` compare.
+    func.instruction(&Instruction::I32Const(56));
     func.instruction(&Instruction::Call(alloc_func_idx));
     func.instruction(&Instruction::LocalSet(4));
 
@@ -152,6 +153,15 @@ pub(super) fn build_task_create_function(alloc_func_idx: u32) -> Function {
         memory_index: 0,
     }));
 
+    // [task_ptr + 48] = elapsed = 0 (i64)
+    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::I64Const(0));
+    func.instruction(&Instruction::I64Store(MemArg {
+        offset: 48,
+        align: 3,
+        memory_index: 0,
+    }));
+
     // return task_ptr
     func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::End);
@@ -161,12 +171,19 @@ pub(super) fn build_task_create_function(alloc_func_idx: u32) -> Function {
 
 /// Builds the `__aipo_task_drive(task_ptr: i32) -> i64` function.
 pub(super) fn build_task_drive_function(sig_0: u32, sig_1: u32, sig_2: u32) -> Function {
-    // 4 locals:
+    // 6 locals:
     // local 1: status (i32)
     // local 2: fn_idx (i32)
     // local 3: arg_count (i32)
     // local 4: res (i64)
-    let mut func = Function::new([(3, ValType::I32), (1, ValType::I64)]);
+    // local 5: begin (i64)
+    let mut func = Function::new([(3, ValType::I32), (2, ValType::I64)]);
+
+    // begin = __aipo_virtual_time. Each task is timed from its own start, so
+    // sibling tasks are compared as if they ran concurrently: the body's sleeps
+    // add up locally, and the clock is restored afterwards.
+    func.instruction(&Instruction::GlobalGet(1));
+    func.instruction(&Instruction::LocalSet(5));
 
     // status = [task_ptr + 0]
     func.instruction(&Instruction::LocalGet(0));
@@ -295,6 +312,21 @@ pub(super) fn build_task_drive_function(sig_0: u32, sig_1: u32, sig_2: u32) -> F
         align: 2,
         memory_index: 0,
     }));
+
+    // [task_ptr + 48] = elapsed = now - begin
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::GlobalGet(1));
+    func.instruction(&Instruction::LocalGet(5));
+    func.instruction(&Instruction::I64Sub);
+    func.instruction(&Instruction::I64Store(MemArg {
+        offset: 48,
+        align: 3,
+        memory_index: 0,
+    }));
+
+    // Restore the clock so the next member of a join starts from the same instant.
+    func.instruction(&Instruction::LocalGet(5));
+    func.instruction(&Instruction::GlobalSet(1));
 
     // return res
     func.instruction(&Instruction::LocalGet(4));
@@ -2215,13 +2247,35 @@ pub(super) fn build_list_transform_function(
     list_get_idx: u32,
     list_set_idx: u32,
     callback_type_idx: u32,
+    env_global: u32,
 ) -> Function {
-    let mut func = Function::new([(3, ValType::I32)]);
+    let mut func = Function::new([(3, ValType::I32), (2, ValType::I32)]);
     // local 0: list
-    // local 1: callback table index
+    // local 1: callback record
     // local 2: new list
     // local 3: len
     // local 4: i
+    // local 5: caller environment
+    // local 6: callback table index
+
+    // A callback is a record `{table_idx, env}`; install its environment for the
+    // duration of the loop and put the caller's back afterwards.
+    func.instruction(&Instruction::GlobalGet(env_global));
+    func.instruction(&Instruction::LocalSet(5));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 4,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::GlobalSet(env_global));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(6));
 
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::Call(list_len_idx));
@@ -2246,7 +2300,7 @@ pub(super) fn build_list_transform_function(
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::Call(list_get_idx));
-    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::LocalGet(6));
     func.instruction(&Instruction::CallIndirect {
         type_index: callback_type_idx,
         table_index: 0,
@@ -2261,6 +2315,8 @@ pub(super) fn build_list_transform_function(
     func.instruction(&Instruction::Br(0));
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalGet(5));
+    func.instruction(&Instruction::GlobalSet(env_global));
     func.instruction(&Instruction::LocalGet(2));
     func.instruction(&Instruction::End);
     func
@@ -2273,14 +2329,34 @@ pub(super) fn build_list_filter_function(
     list_get_idx: u32,
     list_add_idx: u32,
     callback_type_idx: u32,
+    env_global: u32,
 ) -> Function {
-    let mut func = Function::new([(3, ValType::I32), (1, ValType::I64)]);
+    let mut func = Function::new([(3, ValType::I32), (1, ValType::I64), (2, ValType::I32)]);
     // local 0: list
-    // local 1: callback table index
+    // local 1: callback record
     // local 2: new list
     // local 3: len
     // local 4: i
     // local 5: item
+    // local 6: caller environment
+    // local 7: callback table index
+
+    func.instruction(&Instruction::GlobalGet(env_global));
+    func.instruction(&Instruction::LocalSet(6));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 4,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::GlobalSet(env_global));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(7));
 
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::Call(list_len_idx));
@@ -2305,11 +2381,14 @@ pub(super) fn build_list_filter_function(
     func.instruction(&Instruction::Call(list_get_idx));
     func.instruction(&Instruction::LocalSet(5));
     func.instruction(&Instruction::LocalGet(5));
-    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::LocalGet(7));
     func.instruction(&Instruction::CallIndirect {
         type_index: callback_type_idx,
         table_index: 0,
     });
+    // The callback answers on the uniform ABI, where `0` is false.
+    func.instruction(&Instruction::I64Const(0));
+    func.instruction(&Instruction::I64Ne);
     func.instruction(&Instruction::If(BlockType::Empty));
     func.instruction(&Instruction::LocalGet(2));
     func.instruction(&Instruction::LocalGet(5));
@@ -2324,6 +2403,8 @@ pub(super) fn build_list_filter_function(
     func.instruction(&Instruction::Br(0));
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalGet(6));
+    func.instruction(&Instruction::GlobalSet(env_global));
     func.instruction(&Instruction::LocalGet(2));
     func.instruction(&Instruction::End);
     func
@@ -2450,10 +2531,10 @@ pub(super) fn build_list_sort_function() -> Function {
 }
 
 /// Builds `__aipo_list_sort_by(list_ptr: i32, callback: i32) -> i32`.
-pub(super) fn build_list_sort_by_function(callback_type_idx: u32) -> Function {
-    let mut func = Function::new([(4, ValType::I32), (3, ValType::I64)]);
+pub(super) fn build_list_sort_by_function(callback_type_idx: u32, env_global: u32) -> Function {
+    let mut func = Function::new([(4, ValType::I32), (3, ValType::I64), (2, ValType::I32)]);
     // local 0: list
-    // local 1: callback
+    // local 1: callback record
     // local 2: buf
     // local 3: len
     // local 4: i
@@ -2461,6 +2542,24 @@ pub(super) fn build_list_sort_by_function(callback_type_idx: u32) -> Function {
     // local 6: key_i
     // local 7: key_i_sort
     // local 8: key_j_sort
+    // local 9: caller environment
+    // local 10: callback table index
+    func.instruction(&Instruction::GlobalGet(env_global));
+    func.instruction(&Instruction::LocalSet(9));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 4,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::GlobalSet(env_global));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(10));
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
@@ -2495,7 +2594,7 @@ pub(super) fn build_list_sort_by_function(callback_type_idx: u32) -> Function {
     }));
     func.instruction(&Instruction::LocalSet(6));
     func.instruction(&Instruction::LocalGet(6));
-    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::LocalGet(10));
     func.instruction(&Instruction::CallIndirect {
         type_index: callback_type_idx,
         table_index: 0,
@@ -2521,7 +2620,7 @@ pub(super) fn build_list_sort_by_function(callback_type_idx: u32) -> Function {
         align: 3,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::LocalGet(10));
     func.instruction(&Instruction::CallIndirect {
         type_index: callback_type_idx,
         table_index: 0,
@@ -2581,6 +2680,8 @@ pub(super) fn build_list_sort_by_function(callback_type_idx: u32) -> Function {
     func.instruction(&Instruction::Br(0));
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalGet(9));
+    func.instruction(&Instruction::GlobalSet(env_global));
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::End);
     func

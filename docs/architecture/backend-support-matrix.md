@@ -1,7 +1,7 @@
 # Matriz de suporte por backend
 
 **Status:** evidência operacional, não certificação universal.
-**Data da medição:** 2026-11-09.
+**Data da medição:** 2026-12-04.
 **Fonte:** `aipo plan`, `aipo check --wasm`, `aipo run --engine=vm|reg`, `cargo test --workspace` e corpus `docs/conformance/`.
 
 ## Como ler
@@ -16,18 +16,18 @@
 | Backend | Cobertura nativa | Fallback | Saída igual | Observação |
 | --- | ---: | ---: | ---: | --- |
 | Stack VM | 36/36 | 0 | 36/36 | Referência de semântica |
-| RegVM | 33/36 | 3/36 | 36/36 | Fallback: closures e `fn` aninhado com captura, funções async. `init`/`invariant` com rollback, contratos de interface com operações, `attempt`/`or_else` e métodos de ordem superior rodam nativos |
+| RegVM | 36/36 | 0 | 36/36 | Closures e `fn` aninhado com captura compartilham uma célula por local capturado; `async`/`await`, combinadores e grupos rodam nativos |
 | JavaScript | 36/36 | 0 | 36/36 | Bundle ESM; requer Node com ESM |
-| WebAssembly | 30/36 | — | 30/36 | Subset; falhas de compilação emitem `AIPO_COMPILE_WASM_UNSUPPORTED`. Cobre `init`/`invariant` com rollback de mutação, módulo `string` completo (incluindo normalização NFC, case folding e trim Unicode), `Dict` posicional, `await`/`task.spawn`/`task.all` e contratos `T?`. Limites (declarados, não silenciosos): `fn` aninhado ou closure que captura variável do frame externo e combinadores async que exigem agendador. Cada um é recusado com `AIPO_COMPILE_WASM_UNSUPPORTED` e a receita `use --engine=vm`, em vez de produzir saída diferente da VM |
+| WebAssembly | 36/36 | — | 36/36 | Cobre o corpus inteiro: closures com captura compartilhada (ABI uniforme `(i64..) -> i64`), módulo `string` completo (NFC, case folding, trim Unicode), `Dict` posicional, `time`, `await`/`task.spawn`/`task.all`/`race`/`timeout`/groups e contratos `T?`. Recusas que restarem continuam declaradas com `AIPO_COMPILE_WASM_UNSUPPORTED` e a receita `use --engine=vm` |
 
 ## Exemplos executáveis
 
 | Backend | Cobertura | Saída igual | Observação |
 | --- | ---: | ---: | --- |
 | Stack VM | 23/23 com `.stdout` | 23/23 | 3 exemplos de host não têm snapshot |
-| RegVM | 22/23 nativos; 1/23 fallback | 23/23 | Fallback explícito preserva a saída |
+| RegVM | 23/23 nativos | 23/23 | Sem fallback nos exemplos com snapshot |
 | JavaScript | 23/23 | 23/23 | O build grava `package.json` com `"type": "module"` |
-| WebAssembly | 18/23 exemplos com `.stdout` | — | Programas de host e closure com captura ainda não compilam; NFC agora é suportado |
+| WebAssembly | 23/23 exemplos com `.stdout` | 23/23 | Programas de host sem snapshot continuam fora da medição |
 
 ## Outros subsistemas
 
