@@ -2071,11 +2071,50 @@ impl RegVm {
                     })?;
                     let mut upvalues = Vec::with_capacity(count);
                     for i in 0..count {
-                        upvalues.push(Rc::new(RefCell::new(self.registers[a + i].clone())));
+                        // A capture that already holds a cell is shared by reference, so
+                        // the closure and the enclosing frame observe one storage
+                        // location. Wrapping it again would snapshot the cell and hide
+                        // later writes — that is why `bump` and `describe` disagreed.
+                        upvalues.push(match &self.registers[a + i] {
+                            Value::Cell(cell) => Rc::clone(cell),
+                            other => Rc::new(RefCell::new(other.clone())),
+                        });
                     }
-                    // Captures snapshot their value at creation time, matching the stack VM.
                     self.registers[a] =
                         Value::closure(func_idx, func.arity, upvalues, func.is_async);
+                }
+                RegOpCode::BoxLocal => {
+                    let slot = inst.bx() as usize;
+                    if slot >= 256 {
+                        return Err(self.corrupted("boxed local outside register file"));
+                    }
+                    // Idempotent: an enclosing frame may already have boxed this slot
+                    // when an earlier closure captured it.
+                    if !matches!(self.registers[slot], Value::Cell(_)) {
+                        let current = self.registers[slot].clone();
+                        self.registers[slot] =
+                            Value::Cell(std::rc::Rc::new(std::cell::RefCell::new(current)));
+                    }
+                }
+                RegOpCode::GetBoxedLocal => {
+                    let slot = inst.bx() as usize;
+                    let cell = match self.registers.get(slot) {
+                        Some(Value::Cell(cell)) => std::rc::Rc::clone(cell),
+                        _ => {
+                            return Err(self.corrupted("GetBoxedLocal on an unboxed slot"));
+                        }
+                    };
+                    self.registers[a] = cell.borrow().clone();
+                }
+                RegOpCode::SetBoxedLocal => {
+                    let slot = inst.bx() as usize;
+                    let value = self.registers[a].clone();
+                    match self.registers.get(slot) {
+                        Some(Value::Cell(cell)) => *cell.borrow_mut() = value,
+                        _ => {
+                            return Err(self.corrupted("SetBoxedLocal on an unboxed slot"));
+                        }
+                    }
                 }
                 RegOpCode::GetUpvalue => {
                     let bx = inst.bx() as usize;

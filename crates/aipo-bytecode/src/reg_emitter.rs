@@ -4,7 +4,7 @@ use crate::instruction::{RegInstruction, RegOpCode};
 use crate::opcode::Constant;
 use aipo_ir::{BinaryOp, CoreConstant, CoreFunction, CoreInst, UnaryOp};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A compiled function for the virtual register machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,6 +64,11 @@ pub struct RegEmitter {
     upvalues: HashMap<String, u16>,
     /// Signature-contract descriptors collected while compiling the current function.
     contracts: Vec<RegContract>,
+    /// Locals promoted to a shared cell by `BoxLocal`.
+    ///
+    /// Canon captures mutable bindings by reference, so a captured local has to be
+    /// read and written through one cell in both the closure and this frame.
+    boxed_locals: HashSet<String>,
     max_reg: usize,
 }
 
@@ -80,7 +85,7 @@ impl RegEmitter {
     /// Rejects unsupported IR and values that cannot fit the fixed instruction encoding.
     #[allow(unused_assignments)]
     pub fn compile_function(mut self, func: &CoreFunction) -> Result<RegCompiledFunction, String> {
-        if func.is_async || !func.upvalues.is_empty() {
+        if func.is_async {
             return Err(format!(
                 "function `{}` requires async or closure support; use --engine=vm",
                 func.name
@@ -614,6 +619,16 @@ impl RegEmitter {
                         0,
                     ));
                 }
+                CoreInst::BoxLocal(name, _) => {
+                    if let Some(&slot) = slot_map.get(name) {
+                        self.boxed_locals.insert(name.clone());
+                        self.emit(RegInstruction::encode_abx(
+                            RegOpCode::BoxLocal,
+                            slot as u8,
+                            slot as u32,
+                        ));
+                    }
+                }
                 CoreInst::GetUpvalue(name, _) => {
                     self.track_reg(top);
                     if let Some(&idx) = self.upvalues.get(name) {
@@ -658,6 +673,22 @@ impl RegEmitter {
                                 0,
                                 0,
                             ));
+                        } else if self.boxed_locals.contains(capture)
+                            && let Some(&slot) = slot_map.get(capture)
+                        {
+                            // The closure captures the *cell*, not the value inside
+                            // it: `MakeClosure` builds a new `Rc` over what it reads,
+                            // so passing the dereferenced value gave every closure its
+                            // own copy and the enclosing frame's writes became
+                            // invisible to it.
+                            self.emit(RegInstruction::encode_abc(
+                                RegOpCode::Move,
+                                top as u8,
+                                slot as u16,
+                                0,
+                            ));
+                            top += 1;
+                            continue;
                         } else {
                             self.emit_load(capture, top, &slot_map);
                         }
@@ -817,13 +848,9 @@ impl RegEmitter {
                 | CoreInst::SealStruct(..) => (1, 1),
                 CoreInst::AssertContract { .. } => (1, 1),
                 CoreInst::Dup(..) => (1, 2),
-                // The register engine keeps every local in a flat register, so it has no
-                // place for a shared cell. A captured mutable binding needs the canonical
-                // engine's cell-based storage; refusing keeps the fallback explicit
-                // instead of silently snapshotting the value.
-                CoreInst::BoxLocal(..) => {
-                    return Err("captured mutable bindings require --engine=vm".into());
-                }
+                // Boxing a local rewrites its own slot; the evaluation stack is
+                // unaffected.
+                CoreInst::BoxLocal(..) => (0, 0),
                 CoreInst::BuildList(count, _) => {
                     if *count > 255 {
                         return Err("list count exceeds 8-bit operand".into());
@@ -937,6 +964,16 @@ impl RegEmitter {
     /// globals in that order (mirroring the stack emitter's layout).
     fn emit_load(&mut self, name: &str, dest: usize, slots: &HashMap<String, usize>) {
         if let Some(&slot) = slots.get(name) {
+            // A boxed local lives in a shared cell, so reading it dereferences
+            // the cell instead of moving the register.
+            if self.boxed_locals.contains(name) {
+                self.emit(RegInstruction::encode_abx(
+                    RegOpCode::GetBoxedLocal,
+                    dest as u8,
+                    slot as u32,
+                ));
+                return;
+            }
             self.emit(RegInstruction::encode_abc(
                 RegOpCode::Move,
                 dest as u8,
@@ -962,6 +999,14 @@ impl RegEmitter {
     /// Emits a store of register `src` into `name`.
     fn emit_store(&mut self, name: &str, src: usize, slots: &HashMap<String, usize>) {
         if let Some(&slot) = slots.get(name) {
+            if self.boxed_locals.contains(name) {
+                self.emit(RegInstruction::encode_abx(
+                    RegOpCode::SetBoxedLocal,
+                    src as u8,
+                    slot as u32,
+                ));
+                return;
+            }
             self.emit(RegInstruction::encode_abc(
                 RegOpCode::Move,
                 slot as u8,
@@ -1012,6 +1057,7 @@ impl RegEmitter {
                 prologue_functions: Vec::new(),
                 upvalues: HashMap::new(),
                 contracts: Vec::new(),
+                boxed_locals: HashSet::new(),
                 max_reg: 0,
             };
             let compiled = emitter.compile_function(func)?;
@@ -1036,6 +1082,7 @@ impl RegEmitter {
             prologue_functions,
             upvalues: HashMap::new(),
             contracts: Vec::new(),
+            boxed_locals: HashSet::new(),
             max_reg: 0,
         };
         let top_level = top_emitter.compile_function(&module.top_level)?;

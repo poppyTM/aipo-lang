@@ -163,6 +163,16 @@ pub enum RegOpCode {
     /// Await a task: `R[A] = await R[A]`. Suspends the running task when the
     /// operand is a live, non-terminal `Task`.
     Await = 88,
+    /// Replace a local slot with a shared cell seeded from its current value.
+    ///
+    /// Canon captures mutable bindings by reference: an assignment inside a
+    /// closure and a read in the enclosing frame must observe one storage
+    /// location. Bx addresses the local slot.
+    BoxLocal = 89,
+    /// Read a boxed local: `R[A] = *R[Bx slot]`. The slot holds a `Cell`.
+    GetBoxedLocal = 90,
+    /// Write a boxed local: `*R[Bx slot] = R[A]`.
+    SetBoxedLocal = 91,
 }
 
 impl RegOpCode {
@@ -234,6 +244,9 @@ impl RegOpCode {
             86 => Some(Self::FillSelfCapture),
             87 => Some(Self::CheckMutations),
             88 => Some(Self::Await),
+            89 => Some(Self::BoxLocal),
+            90 => Some(Self::GetBoxedLocal),
+            91 => Some(Self::SetBoxedLocal),
             _ => None,
         }
     }

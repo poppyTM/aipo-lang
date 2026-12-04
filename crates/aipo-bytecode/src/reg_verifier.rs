@@ -106,6 +106,35 @@ impl RegVerifier {
             let mut string_constants = Vec::new();
             match op {
                 Nop | Jump | PopHandler | IterGuardEnd => {}
+                BoxLocal => {
+                    // Bx addresses a local slot, already validated as a register.
+                    if inst.bx() as usize >= 256 {
+                        return Err(format!(
+                            "instruction {pc}: local slot outside register file"
+                        ));
+                    }
+                    reads.push(inst.bx() as usize);
+                    writes.push(inst.bx() as usize);
+                }
+                GetBoxedLocal => {
+                    if inst.bx() as usize >= 256 {
+                        return Err(format!(
+                            "instruction {pc}: local slot outside register file"
+                        ));
+                    }
+                    reads.push(inst.bx() as usize);
+                    writes.push(a);
+                }
+                SetBoxedLocal => {
+                    if inst.bx() as usize >= 256 {
+                        return Err(format!(
+                            "instruction {pc}: local slot outside register file"
+                        ));
+                    }
+                    reads.push(a);
+                    reads.push(inst.bx() as usize);
+                    writes.push(inst.bx() as usize);
+                }
                 LoadConst => {
                     if inst.bx() as usize >= constants.len() {
                         return Err(format!("instruction {pc}: constant outside pool"));
