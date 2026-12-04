@@ -88,6 +88,30 @@ fn iteration_uses_full_index_register_and_primary_dict_keys() {
 }
 
 #[test]
+fn a_failure_argument_becomes_the_call_outcome() {
+    // `println(math.clamp(5, 3, 0))`: the inner call answers a `Failure`, which is
+    // the outer call's outcome. Dispatching anyway printed the failure object and
+    // exited successfully, where the stack VM reports an uncaught failure.
+    let mut vm = RegVm::new();
+    vm.registers[0] = Value::Function {
+        entry_ip: 1,
+        arity: 1,
+        is_async: false,
+    };
+    vm.registers[1] = Value::failure("boom");
+    let result = vm
+        .run(&[
+            I::encode_abc(O::Call, 0, 1, 0),
+            I::encode_abc(O::Return, 0, 0, 0),
+        ])
+        .expect("propagation is not a fault");
+    assert!(
+        result.is_failure(),
+        "expected the argument's failure, got {result:?}"
+    );
+}
+
+#[test]
 fn closures_capture_one_shared_cell_per_boxed_local() {
     let mut vm = RegVm::new();
     // Callee: upvalue 0 += 1, return it.

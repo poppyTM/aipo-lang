@@ -4,7 +4,9 @@ use std::io::Write;
 #[cfg(feature = "wasmtime")]
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "wasmtime")]
-use wasmtime::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{
+    Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+};
 
 /// Optional execution limits for a single Wasmtime invocation.
 #[derive(Debug, Clone, Copy, Default)]
@@ -34,7 +36,11 @@ impl std::fmt::Display for WasmRuntimeError {
         match self {
             Self::Instantiation(msg) => write!(f, "Wasm instantiation error: {msg}"),
             Self::Execution(msg) => {
-                if msg.contains("divide by zero") {
+                if msg.contains("[AIPO_RT_") {
+                    // The runner already built the canonical fault line (an
+                    // uncaught failure or a trap it could name), so keep it.
+                    write!(f, "{msg}")
+                } else if msg.contains("divide by zero") {
                     write!(
                         f,
                         "[AIPO_RT_DIV_ZERO] runtime fault [AIPO_RT_DIV_ZERO]: division by zero"
@@ -143,6 +149,70 @@ pub fn execute_wasm_with_options(
 ) -> Result<i64, WasmRuntimeError> {
     let mut runner = WasmRunner::new()?;
     runner.execute(wasm_bytes, stdout, options)
+}
+
+/// Turns a guest trap into the language fault its site recorded.
+///
+/// The panic global is written immediately before the `unreachable`, so a trap
+/// that still carries its default zero means the module trapped for a reason the
+/// emitter did not label (an out-of-bounds table access, for instance) and the raw
+/// Wasmtime message is the honest answer.
+#[cfg(feature = "wasmtime")]
+fn fault_from_trap(
+    store: &mut Store<HostState>,
+    instance: &Instance,
+    raw: String,
+) -> WasmRuntimeError {
+    if raw.contains("unreachable")
+        && let Some(code) = instance
+            .get_global(&mut *store, "__aipo_panic_code")
+            .and_then(|global| global.get(&mut *store).i32())
+    {
+        let named = match code {
+            1 => Some(("AIPO_RT_INDEX_OUT_OF_RANGE", "index out of range")),
+            2 => Some(("AIPO_RT_CANCELLED", "task cancelled")),
+            3 => Some(("AIPO_RT_KEY_NOT_FOUND", "key not found")),
+            4 => Some(("AIPO_RT_TYPE_MISMATCH", "invariant violation")),
+            5 => Some(("AIPO_RT_OVERFLOW", "memory exhausted")),
+            6 => Some(("AIPO_RT_TYPE_MISMATCH", "type mismatch")),
+            _ => None,
+        };
+        if let Some((code, message)) = named {
+            return WasmRuntimeError::Execution(format!(
+                "[{code}] runtime fault [{code}]: {message}"
+            ));
+        }
+    }
+    WasmRuntimeError::Execution(raw)
+}
+
+/// Reads the failure globals after a run and builds the canonical uncaught-failure
+/// line, or `None` when the program finished without a pending failure.
+///
+/// The emitter stores failures in module globals rather than in the return value,
+/// so a program whose last statement is not a failure still has to be checked here:
+/// without it `fail("x")` in an argument position would exit successfully.
+#[cfg(feature = "wasmtime")]
+fn uncaught_failure(store: &mut Store<HostState>, instance: &Instance) -> Option<String> {
+    let status = instance
+        .get_global(&mut *store, "__aipo_failure_status")?
+        .get(&mut *store)
+        .i32()?;
+    if status == 0 {
+        return None;
+    }
+    let pointer = instance
+        .get_global(&mut *store, "__aipo_failure_msg")?
+        .get(&mut *store)
+        .i32()? as u32 as usize;
+    let memory = instance.get_memory(&mut *store, "memory")?;
+    // Pool layout: a little-endian byte length followed by UTF-8.
+    let mut header = [0u8; 4];
+    memory.read(&mut *store, pointer, &mut header).ok()?;
+    let length = u32::from_le_bytes(header) as usize;
+    let mut bytes = vec![0u8; length];
+    memory.read(&mut *store, pointer + 4, &mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Reusable engine and bounded compiled-module cache. Each invocation uses a fresh store.
@@ -314,33 +384,44 @@ impl WasmRunner {
                 .instantiate(&mut store, &module)
                 .map_err(|e| WasmRuntimeError::Instantiation(e.to_string()))?;
             if let Ok(func) = instance.get_typed_func::<(), i64>(&mut store, "__top_level__") {
-                return func
+                let code = func
                     .call(&mut store, ())
-                    .map_err(|e| WasmRuntimeError::Execution(format!("{e:#}")));
+                    .map_err(|e| fault_from_trap(&mut store, &instance, format!("{e:#}")))?;
+                if let Some(message) = uncaught_failure(&mut store, &instance) {
+                    return Err(WasmRuntimeError::Execution(format!(
+                        "[AIPO_RT_FAILURE_UNCAUGHT] runtime failure [AIPO_RT_FAILURE_UNCAUGHT]: uncaught failure: {message}"
+                    )));
+                }
+                return Ok(code);
             }
             if let Ok(func) = instance.get_typed_func::<(), ()>(&mut store, "__top_level__") {
                 func.call(&mut store, ())
-                    .map_err(|e| WasmRuntimeError::Execution(format!("{e:#}")))?;
+                    .map_err(|e| fault_from_trap(&mut store, &instance, format!("{e:#}")))?;
+                if let Some(message) = uncaught_failure(&mut store, &instance) {
+                    return Err(WasmRuntimeError::Execution(format!(
+                        "[AIPO_RT_FAILURE_UNCAUGHT] runtime failure [AIPO_RT_FAILURE_UNCAUGHT]: uncaught failure: {message}"
+                    )));
+                }
                 return Ok(0);
             }
             if let Ok(func) = instance.get_typed_func::<(), i64>(&mut store, "run") {
                 return func
                     .call(&mut store, ())
-                    .map_err(|e| WasmRuntimeError::Execution(format!("{e:#}")));
+                    .map_err(|e| fault_from_trap(&mut store, &instance, format!("{e:#}")));
             }
             if let Ok(func) = instance.get_typed_func::<(), ()>(&mut store, "run") {
                 func.call(&mut store, ())
-                    .map_err(|e| WasmRuntimeError::Execution(format!("{e:#}")))?;
+                    .map_err(|e| fault_from_trap(&mut store, &instance, format!("{e:#}")))?;
                 return Ok(0);
             }
             if let Ok(func) = instance.get_typed_func::<(), i64>(&mut store, "main") {
                 return func
                     .call(&mut store, ())
-                    .map_err(|e| WasmRuntimeError::Execution(format!("{e:#}")));
+                    .map_err(|e| fault_from_trap(&mut store, &instance, format!("{e:#}")));
             }
             if let Ok(func) = instance.get_typed_func::<(), ()>(&mut store, "main") {
                 func.call(&mut store, ())
-                    .map_err(|e| WasmRuntimeError::Execution(format!("{e:#}")))?;
+                    .map_err(|e| fault_from_trap(&mut store, &instance, format!("{e:#}")))?;
                 return Ok(0);
             }
             Err(WasmRuntimeError::MissingExport(

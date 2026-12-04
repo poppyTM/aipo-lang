@@ -1218,6 +1218,24 @@ impl RegVm {
                         .get(a + 1..a + 1 + arg_count)
                         .ok_or_else(|| self.corrupted("call arguments exceed register file"))?
                         .to_vec();
+                    // A `Failure` among the arguments is the call's outcome, as in
+                    // the stack VM: `println(math.clamp(5, 3, 0))` must propagate
+                    // rather than print the failure object. The two inspectors
+                    // read failures on purpose and stay exempt.
+                    let inspects_failures = matches!(
+                        &callee,
+                        Value::Native(native)
+                            if native.name == "expect.failure" || native.name == "testing.failure"
+                    );
+                    if !inspects_failures
+                        && let Some(failure) = args.iter().find(|value| value.is_failure()).cloned()
+                    {
+                        match self.store_call_result(RegCall::Value(failure), a as u8) {
+                            Some(pc) => self.pc = pc,
+                            None => return Ok(Value::None),
+                        }
+                        continue;
+                    }
                     match callee {
                         Value::Native(native) if is_task_native(&native.name) => {
                             match self.task_call(&native.name, &args, code)? {

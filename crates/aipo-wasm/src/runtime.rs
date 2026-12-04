@@ -8,6 +8,28 @@
 
 use wasm_encoder::{BlockType, Function, Instruction, MemArg, ValType};
 
+/// Module-global slot the guest writes before trapping, so the host can name the
+/// fault instead of surfacing a bare `unreachable`.
+///
+/// Globals 0-4 are the heap pointer, virtual clock, failure status, failure
+/// message and closure environment; the compiler publishes this one as global 5.
+pub(super) const PANIC_GLOBAL: u32 = 5;
+
+pub(super) const PANIC_INDEX: i32 = 1;
+pub(super) const PANIC_CANCELLED: i32 = 2;
+pub(super) const PANIC_KEY: i32 = 3;
+pub(super) const PANIC_TYPE: i32 = 4;
+pub(super) const PANIC_MEMORY: i32 = 5;
+pub(super) const PANIC_TYPE_MISMATCH: i32 = 6;
+
+/// Records `code` in the panic global and traps. The host reads it back after the
+/// trap to report the language-level diagnostic.
+pub(super) fn emit_trap(func: &mut Function, code: i32) {
+    func.instruction(&Instruction::I32Const(code));
+    func.instruction(&Instruction::GlobalSet(PANIC_GLOBAL));
+    func.instruction(&Instruction::Unreachable);
+}
+
 pub(super) fn build_allocator_function() -> Function {
     let mut alloc_fn = Function::new([(2, ValType::I32)]);
     // local 0: size (param)
@@ -55,7 +77,7 @@ pub(super) fn build_allocator_function() -> Function {
     alloc_fn.instruction(&Instruction::I32Const(-1));
     alloc_fn.instruction(&Instruction::I32Eq);
     alloc_fn.instruction(&Instruction::If(BlockType::Empty));
-    alloc_fn.instruction(&Instruction::Unreachable); // Trap on out-of-memory
+    emit_trap(&mut alloc_fn, PANIC_MEMORY); // Trap on out-of-memory
     alloc_fn.instruction(&Instruction::End);
     alloc_fn.instruction(&Instruction::End);
 
@@ -213,7 +235,7 @@ pub(super) fn build_task_drive_function(sig_0: u32, sig_1: u32, sig_2: u32) -> F
     func.instruction(&Instruction::I32Const(4));
     func.instruction(&Instruction::I32Eq);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::Unreachable);
+    emit_trap(&mut func, PANIC_CANCELLED);
     func.instruction(&Instruction::End);
 
     // mark status = 1 (Running)
@@ -735,7 +757,7 @@ pub(super) fn build_dict_get_function() -> Function {
     // 0 here made a missing key read as the integer zero (or as an empty container),
     // which silently produced a wrong value instead of the VM's
     // `AIPO_RT_KEY_NOT_FOUND`.
-    func.instruction(&Instruction::Unreachable);
+    emit_trap(&mut func, PANIC_KEY);
     func.instruction(&Instruction::End);
     func
 }
@@ -1371,7 +1393,7 @@ pub(super) fn build_list_get_function() -> Function {
     func.instruction(&Instruction::I32Const(0));
     func.instruction(&Instruction::I32LtS);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::Unreachable);
+    emit_trap(&mut func, PANIC_INDEX);
     func.instruction(&Instruction::End);
 
     // bounds check: if index >= len trap
@@ -1384,7 +1406,7 @@ pub(super) fn build_list_get_function() -> Function {
     }));
     func.instruction(&Instruction::I32GeS);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::Unreachable);
+    emit_trap(&mut func, PANIC_INDEX);
     func.instruction(&Instruction::End);
 
     // element address = buf_ptr + 8 + index * 8
@@ -1444,7 +1466,7 @@ pub(super) fn build_list_set_function() -> Function {
     func.instruction(&Instruction::I32Const(0));
     func.instruction(&Instruction::I32LtS);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::Unreachable);
+    emit_trap(&mut func, PANIC_INDEX);
     func.instruction(&Instruction::End);
 
     func.instruction(&Instruction::LocalGet(1));
@@ -1456,7 +1478,7 @@ pub(super) fn build_list_set_function() -> Function {
     }));
     func.instruction(&Instruction::I32GeS);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::Unreachable);
+    emit_trap(&mut func, PANIC_INDEX);
     func.instruction(&Instruction::End);
 
     // element address = buf_ptr + 8 + index * 8
@@ -1747,13 +1769,13 @@ pub(super) fn build_list_insert_function(
     func.instruction(&Instruction::I32Const(0));
     func.instruction(&Instruction::I32LtS);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::Unreachable);
+    emit_trap(&mut func, PANIC_INDEX);
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::LocalGet(1));
     func.instruction(&Instruction::LocalGet(3));
     func.instruction(&Instruction::I32GtS);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::Unreachable);
+    emit_trap(&mut func, PANIC_INDEX);
     func.instruction(&Instruction::End);
 
     func.instruction(&Instruction::LocalGet(3));
@@ -1823,7 +1845,7 @@ pub(super) fn build_list_remove_last_function() -> Function {
     func.instruction(&Instruction::I32Const(0));
     func.instruction(&Instruction::I32LeS);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::Unreachable);
+    emit_trap(&mut func, PANIC_INDEX);
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::LocalGet(2));
     func.instruction(&Instruction::I32Const(1));
@@ -1903,13 +1925,13 @@ pub(super) fn build_list_remove_at_function() -> Function {
     func.instruction(&Instruction::I32Const(0));
     func.instruction(&Instruction::I32LtS);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::Unreachable);
+    emit_trap(&mut func, PANIC_INDEX);
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::LocalGet(1));
     func.instruction(&Instruction::LocalGet(3));
     func.instruction(&Instruction::I32GeS);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::Unreachable);
+    emit_trap(&mut func, PANIC_INDEX);
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::LocalGet(2));
     func.instruction(&Instruction::LocalGet(1));

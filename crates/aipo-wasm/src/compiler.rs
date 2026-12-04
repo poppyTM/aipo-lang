@@ -74,6 +74,31 @@ pub(super) enum LocalKind {
     Cell(WasmType, Box<LocalKind>),
 }
 
+/// Whether a kind the compiler already knows cannot be read as a string.
+///
+/// The Wasm backend has no runtime kind tag for ordinary values, so a mismatch
+/// between a native's declared parameter and the argument it receives cannot be
+/// detected at run time. When the argument's kind is statically known, the trap
+/// is emitted at the call site instead of reinterpreting the bits as a pointer.
+fn statically_not_string(kind: &LocalKind) -> bool {
+    match kind {
+        LocalKind::Unknown | LocalKind::Nullable(_) => false,
+        LocalKind::String => false,
+        LocalKind::Cell(_, inner) => statically_not_string(inner),
+        _ => true,
+    }
+}
+
+/// The numeric counterpart of [`statically_not_string`] for `math.*`.
+fn statically_not_numeric(kind: &LocalKind) -> bool {
+    match kind {
+        LocalKind::Unknown | LocalKind::Nullable(_) => false,
+        LocalKind::Int | LocalKind::Float => false,
+        LocalKind::Cell(_, inner) => statically_not_numeric(inner),
+        _ => true,
+    }
+}
+
 /// Function symbols and module bindings relevant to static semantic proofs.
 pub(super) struct FunctionTable {
     pub(super) symbols: HashMap<String, (u32, u32, WasmFnType)>,
@@ -1258,6 +1283,21 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         },
         &ConstExpr::i32_const(0),
     );
+
+    // Global 5: Panic code (`__aipo_panic_code`).
+    //
+    // A trap cannot carry a value, so the site records which language fault it
+    // represents before trapping and the host turns it back into a diagnostic.
+    // Keep this index in step with `runtime::PANIC_GLOBAL`.
+    let panic_global_idx = emitter.add_global(
+        GlobalType {
+            val_type: ValType::I32,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i32_const(0),
+    );
+    emitter.export_global("__aipo_panic_code", panic_global_idx);
 
     // Optional Host I/O Imports (Milestone 6 / ADP-013)
     let has_io = scan_program_for_io(program);
@@ -10062,6 +10102,17 @@ fn compile_expr(
                 && mod_name == "math"
                 && !locals.contains_key(mod_name)
             {
+                for argument in args {
+                    if statically_not_numeric(&infer_expr_kind(
+                        &argument.value,
+                        locals,
+                        functions,
+                        table_indices,
+                        anon_map,
+                    )) {
+                        crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    }
+                }
                 let all_int = args.iter().all(|a| {
                     matches!(
                         infer_expr_kind(&a.value, locals, functions, table_indices, anon_map),
@@ -10725,6 +10776,18 @@ fn compile_expr(
                             message: format!("bad arity for `string.{method_name}`"),
                             span: *span,
                         });
+                    }
+                    if matches!(
+                        method_name.as_str(),
+                        "trim" | "upper" | "lower" | "len" | "byte_len" | "reverse" | "capitalize"
+                    ) && statically_not_string(&infer_expr_kind(
+                        &args[0].value,
+                        locals,
+                        functions,
+                        table_indices,
+                        anon_map,
+                    )) {
+                        crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
                     }
                     let text_ty = compile_expr(
                         &args[0].value,
@@ -13861,7 +13924,7 @@ fn compile_expr(
                     func.instruction(&Instruction::Call(inv_idx));
                     func.instruction(&Instruction::I32Eqz);
                     func.instruction(&Instruction::If(BlockType::Empty));
-                    func.instruction(&Instruction::Unreachable);
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE);
                     func.instruction(&Instruction::End);
                 }
 
