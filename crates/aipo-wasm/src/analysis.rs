@@ -742,6 +742,18 @@ pub(super) fn infer_expr_kind(
                         _ => LocalKind::Unknown,
                     };
                 }
+                // `encoding.hex_encode` answers text; a `String` kind is what makes
+                // the returned handle print as the hex digits instead of an address.
+                if let HirExpr::Identifier(rec_name, _) = &**receiver
+                    && rec_name == "encoding"
+                    && !locals.contains_key(rec_name)
+                    && functions.builtin_is_unshadowed(rec_name)
+                {
+                    return match method_name.as_str() {
+                        "hex_encode" => LocalKind::String,
+                        _ => LocalKind::Unknown,
+                    };
+                }
                 // `math` helpers answer numbers; the integer-valued ones print as
                 // integers, which the representation alone cannot distinguish.
                 if let HirExpr::Identifier(rec_name, _) = &**receiver
@@ -1029,6 +1041,17 @@ pub(super) fn infer_expr_type(
                         return Ok(fn_type.results.first().copied().unwrap_or(WasmType::I64));
                     }
                 }
+            }
+            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+                && let HirExpr::Identifier(module, _) = &**receiver
+                && !locals.contains_key(module)
+                && module == "encoding"
+            {
+                // `encoding.hex_encode` produces a new `String` handle (an `i32`).
+                if method_name == "hex_encode" {
+                    return Ok(WasmType::I32);
+                }
+                return Ok(WasmType::I64);
             }
             if let HirExpr::Dot(receiver, method_name, _) = &**callee
                 && let HirExpr::Identifier(module, _) = &**receiver

@@ -1060,6 +1060,31 @@ fn run() {
 }
 
 #[test]
+fn test_host_io_encoding_hex_encode() {
+    // `hex_encode` reads the same 4-byte-length layout for `Bytes` and `String`,
+    // so both sources must produce the lowercase hex of their raw bytes.
+    let code = r#"
+fn run() {
+  let b = Bytes(2)
+  b[0] = 171
+  b[1] = 205
+  io.println(encoding.hex_encode(b))
+  io.println(encoding.hex_encode("ab"))
+}
+"#;
+    let source = Source::new(SourceId::next(), "test.aipo", code);
+    let (ast, diags) = parse(&source);
+    assert!(diags.is_empty(), "diags: {diags:?}");
+    let hir = lower(ast);
+    let wasm_bytes = compile_hir(&hir).expect("compilation succeeds");
+
+    let mut stdout = Vec::new();
+    let res = execute_wasm(&wasm_bytes, &mut stdout).expect("execution succeeds");
+    assert_eq!(res, 0);
+    assert_eq!(String::from_utf8(stdout).unwrap(), "abcd\n6162\n");
+}
+
+#[test]
 fn test_execute_wasm_entrypoint_return_value() {
     let code = r#"
 fn run() -> Int {

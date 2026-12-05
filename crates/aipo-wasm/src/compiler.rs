@@ -2904,6 +2904,17 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         (bytes_len_func_idx, bytes_len_type_idx, bytes_len_fn_type),
     );
 
+    // Function 26.2: `__aipo_hex_encode(src: i32) -> i32`
+    let hex_encode_fn_type = WasmFnType::new(vec![WasmType::I32], vec![WasmType::I32]);
+    let hex_encode_type_idx = emitter.add_type(hex_encode_fn_type.clone());
+    let hex_encode_fn = build_hex_encode_function(alloc_func_idx);
+    let hex_encode_func_idx = emitter.add_function(hex_encode_type_idx, hex_encode_fn);
+    emitter.export_function("__aipo_hex_encode", hex_encode_func_idx);
+    functions.insert(
+        "__aipo_hex_encode".to_string(),
+        (hex_encode_func_idx, hex_encode_type_idx, hex_encode_fn_type),
+    );
+
     // Function 26.1: `__aipo_bytes_slice(buf: i32, start: i32, end: i32) -> i32`
     let bytes_slice_fn_type = WasmFnType::new(
         vec![WasmType::I32, WasmType::I32, WasmType::I32],
@@ -10663,6 +10674,43 @@ fn compile_expr(
                 // is never observed, since every boundary checks the flag first.
                 func.instruction(&Instruction::I64Const(0));
                 return Ok(WasmType::I64);
+            }
+
+            // Case 0.46b: `encoding.<fn>(...)` module calls.
+            if let HirExpr::Dot(base, method_name, _) = &**callee
+                && let HirExpr::Identifier(mod_name, _) = &**base
+                && mod_name == "encoding"
+                && !locals.contains_key(mod_name)
+            {
+                if method_name == "hex_encode" && args.len() == 1 {
+                    let arg_ty = compile_expr(
+                        &args[0].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, arg_ty, WasmType::I32);
+                    let (hex_encode_idx, _, _) = functions["__aipo_hex_encode"];
+                    func.instruction(&Instruction::Call(hex_encode_idx));
+                    return Ok(WasmType::I32);
+                }
+                return Err(WasmCompileError::UnsupportedExpr {
+                    message: format!(
+                        "`encoding.{method_name}` is not implemented in the Wasm backend; \
+                         use --engine=vm"
+                    ),
+                    span: *span,
+                });
             }
 
             // Case 0.47: `math.<fn>(...)` module calls.

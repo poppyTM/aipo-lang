@@ -4555,6 +4555,114 @@ pub(super) fn build_bytes_len_function() -> Function {
     func
 }
 
+/// Builds `__aipo_hex_encode(src: i32) -> i32`.
+///
+/// `src` is a `Bytes` or `String` handle: a 4-byte length header followed by the
+/// payload. The result is a new `String` handle holding the lowercase hex form.
+pub(super) fn build_hex_encode_function(alloc_func_idx: u32) -> Function {
+    // params: 0=src
+    // locals: 1=len, 2=i, 3=dst, 4=byte, 5=digit
+    let mut func = Function::new([(5, ValType::I32)]);
+
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(1));
+
+    // dst = alloc(len * 2 + 4)
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Const(2));
+    func.instruction(&Instruction::I32Mul);
+    func.instruction(&Instruction::I32Const(4));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::Call(alloc_func_idx));
+    func.instruction(&Instruction::LocalSet(3));
+
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Const(2));
+    func.instruction(&Instruction::I32Mul);
+    func.instruction(&Instruction::I32Store(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::LocalSet(2));
+
+    func.instruction(&Instruction::Block(BlockType::Empty));
+    func.instruction(&Instruction::Loop(BlockType::Empty));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32GeS);
+    func.instruction(&Instruction::BrIf(1));
+
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Load8U(MemArg {
+        offset: 4,
+        align: 0,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(4));
+
+    // High nibble lands at `i * 2`, low nibble at `i * 2 + 1`.
+    for (shift, at) in [(4, 0), (0, 1)] {
+        func.instruction(&Instruction::LocalGet(4));
+        if shift > 0 {
+            func.instruction(&Instruction::I32Const(shift));
+            func.instruction(&Instruction::I32ShrU);
+        }
+        func.instruction(&Instruction::I32Const(0xF));
+        func.instruction(&Instruction::I32And);
+        func.instruction(&Instruction::LocalSet(5));
+
+        func.instruction(&Instruction::LocalGet(5));
+        func.instruction(&Instruction::I32Const(10));
+        func.instruction(&Instruction::I32LtS);
+        func.instruction(&Instruction::If(BlockType::Empty));
+        func.instruction(&Instruction::LocalGet(5));
+        func.instruction(&Instruction::I32Const(i32::from(b'0')));
+        func.instruction(&Instruction::I32Add);
+        func.instruction(&Instruction::LocalSet(5));
+        func.instruction(&Instruction::Else);
+        func.instruction(&Instruction::LocalGet(5));
+        func.instruction(&Instruction::I32Const(i32::from(b'a') - 10));
+        func.instruction(&Instruction::I32Add);
+        func.instruction(&Instruction::LocalSet(5));
+        func.instruction(&Instruction::End);
+
+        func.instruction(&Instruction::LocalGet(3));
+        func.instruction(&Instruction::LocalGet(2));
+        func.instruction(&Instruction::I32Const(2));
+        func.instruction(&Instruction::I32Mul);
+        func.instruction(&Instruction::I32Add);
+        func.instruction(&Instruction::LocalGet(5));
+        func.instruction(&Instruction::I32Store8(MemArg {
+            offset: 4 + at,
+            align: 0,
+            memory_index: 0,
+        }));
+    }
+
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::LocalSet(2));
+    func.instruction(&Instruction::Br(0));
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::End);
+
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::End);
+    func
+}
+
 /// Builds `__aipo_bytes_slice(buf: i32, start: i32, end: i32) -> i32`.
 ///
 /// Returns a fresh managed block holding `buf[start..end]`, clamped to the source
