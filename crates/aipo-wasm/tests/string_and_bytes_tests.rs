@@ -184,3 +184,34 @@ io.println(s + " Wasm " + 1)
     assert_eq!(res, 0);
     assert_eq!(String::from_utf8(stdout).unwrap(), "Aipo Wasm 1\n");
 }
+
+#[test]
+fn test_string_contains_reports_a_match_at_position_zero() {
+    let code = r#"
+fn starts_with_a() -> Bool {
+  return string.contains("abc", "a")
+}
+
+fn absent() -> Bool {
+  return string.contains("abc", "zz")
+}
+
+fn find_at_zero() -> Int {
+  return string.find("abc", "a")
+}
+"#;
+    let (mut store, instance) = instantiate_aipo(code);
+    let contains = instance
+        .get_typed_func::<(), i32>(&mut store, "starts_with_a")
+        .expect("starts_with_a");
+    let absent = instance
+        .get_typed_func::<(), i32>(&mut store, "absent")
+        .expect("absent");
+    let found = instance
+        .get_typed_func::<(), i64>(&mut store, "find_at_zero")
+        .expect("find_at_zero");
+
+    assert_eq!(contains.call(&mut store, ()).unwrap(), 1);
+    assert_eq!(absent.call(&mut store, ()).unwrap(), 0);
+    assert_eq!(found.call(&mut store, ()).unwrap(), 0);
+}

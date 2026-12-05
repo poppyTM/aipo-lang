@@ -2090,11 +2090,51 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         (list_add_func_idx, list_add_type_idx, list_add_fn_type),
     );
 
-    // Function 11.6: `__aipo_list_contains(list_ptr: i32, value: i64) -> i32`
-    let list_contains_fn_type =
-        WasmFnType::new(vec![WasmType::I32, WasmType::I64], vec![WasmType::I32]);
+    // Comparison helpers: string order is byte-wise, and the collection helpers
+    // compare elements through the kind the compiler proved, never raw handles.
+    let str_cmp_fn_type = WasmFnType::new(vec![WasmType::I32, WasmType::I32], vec![WasmType::I32]);
+    let str_cmp_type_idx = emitter.add_type(str_cmp_fn_type.clone());
+    let str_cmp_fn = build_string_cmp_function();
+    let str_cmp_func_idx = emitter.add_function(str_cmp_type_idx, str_cmp_fn);
+    emitter.export_function("__aipo_str_cmp", str_cmp_func_idx);
+    functions.insert(
+        "__aipo_str_cmp".to_string(),
+        (str_cmp_func_idx, str_cmp_type_idx, str_cmp_fn_type),
+    );
+
+    let value_eq_fn_type = WasmFnType::new(
+        vec![WasmType::I64, WasmType::I64, WasmType::I32, WasmType::I32],
+        vec![WasmType::I32],
+    );
+    let value_eq_type_idx = emitter.add_type(value_eq_fn_type.clone());
+    let value_eq_fn = build_value_eq_function(str_cmp_func_idx);
+    let value_eq_func_idx = emitter.add_function(value_eq_type_idx, value_eq_fn);
+    emitter.export_function("__aipo_value_eq", value_eq_func_idx);
+    functions.insert(
+        "__aipo_value_eq".to_string(),
+        (value_eq_func_idx, value_eq_type_idx, value_eq_fn_type),
+    );
+
+    let value_cmp_fn_type = WasmFnType::new(
+        vec![WasmType::I64, WasmType::I64, WasmType::I32],
+        vec![WasmType::I32],
+    );
+    let value_cmp_type_idx = emitter.add_type(value_cmp_fn_type.clone());
+    let value_cmp_fn = build_value_cmp_function(str_cmp_func_idx);
+    let value_cmp_func_idx = emitter.add_function(value_cmp_type_idx, value_cmp_fn);
+    emitter.export_function("__aipo_value_cmp", value_cmp_func_idx);
+    functions.insert(
+        "__aipo_value_cmp".to_string(),
+        (value_cmp_func_idx, value_cmp_type_idx, value_cmp_fn_type),
+    );
+
+    // Function 11.6: `__aipo_list_contains(list_ptr: i32, value: i64, elem_kind: i32, value_kind: i32) -> i32`
+    let list_contains_fn_type = WasmFnType::new(
+        vec![WasmType::I32, WasmType::I64, WasmType::I32, WasmType::I32],
+        vec![WasmType::I32],
+    );
     let list_contains_type_idx = emitter.add_type(list_contains_fn_type.clone());
-    let list_contains_fn = build_list_contains_function();
+    let list_contains_fn = build_list_contains_function(value_eq_func_idx);
     let list_contains_func_idx = emitter.add_function(list_contains_type_idx, list_contains_fn);
     emitter.export_function("__aipo_list_contains", list_contains_func_idx);
     functions.insert(
@@ -2161,11 +2201,13 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         ),
     );
 
-    // Function 11.10: `__aipo_list_remove(list_ptr: i32, value: i64) -> i64`
-    let list_remove_fn_type =
-        WasmFnType::new(vec![WasmType::I32, WasmType::I64], vec![WasmType::I64]);
+    // Function 11.10: `__aipo_list_remove(list_ptr: i32, value: i64, elem_kind: i32, value_kind: i32) -> i64`
+    let list_remove_fn_type = WasmFnType::new(
+        vec![WasmType::I32, WasmType::I64, WasmType::I32, WasmType::I32],
+        vec![WasmType::I64],
+    );
     let list_remove_type_idx = emitter.add_type(list_remove_fn_type.clone());
-    let list_remove_fn = build_list_remove_function(list_remove_at_func_idx);
+    let list_remove_fn = build_list_remove_function(list_remove_at_func_idx, value_eq_func_idx);
     let list_remove_func_idx = emitter.add_function(list_remove_type_idx, list_remove_fn);
     emitter.export_function("__aipo_list_remove", list_remove_func_idx);
     functions.insert(
@@ -2188,11 +2230,13 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         (list_clear_func_idx, list_clear_type_idx, list_clear_fn_type),
     );
 
-    // Function 11.12: `__aipo_list_count(list_ptr: i32, value: i64) -> i64`
-    let list_count_fn_type =
-        WasmFnType::new(vec![WasmType::I32, WasmType::I64], vec![WasmType::I64]);
+    // Function 11.12: `__aipo_list_count(list_ptr: i32, value: i64, elem_kind: i32, value_kind: i32) -> i64`
+    let list_count_fn_type = WasmFnType::new(
+        vec![WasmType::I32, WasmType::I64, WasmType::I32, WasmType::I32],
+        vec![WasmType::I64],
+    );
     let list_count_type_idx = emitter.add_type(list_count_fn_type.clone());
-    let list_count_fn = build_list_count_function();
+    let list_count_fn = build_list_count_function(value_eq_func_idx);
     let list_count_func_idx = emitter.add_function(list_count_type_idx, list_count_fn);
     emitter.export_function("__aipo_list_count", list_count_func_idx);
     functions.insert(
@@ -2200,11 +2244,13 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         (list_count_func_idx, list_count_type_idx, list_count_fn_type),
     );
 
-    // Function 11.13: `__aipo_list_find(list_ptr: i32, value: i64) -> i64`
-    let list_find_fn_type =
-        WasmFnType::new(vec![WasmType::I32, WasmType::I64], vec![WasmType::I64]);
+    // Function 11.13: `__aipo_list_find(list_ptr: i32, value: i64, elem_kind: i32, value_kind: i32) -> i64`
+    let list_find_fn_type = WasmFnType::new(
+        vec![WasmType::I32, WasmType::I64, WasmType::I32, WasmType::I32],
+        vec![WasmType::I64],
+    );
     let list_find_type_idx = emitter.add_type(list_find_fn_type.clone());
-    let list_find_fn = build_list_find_function();
+    let list_find_fn = build_list_find_function(value_eq_func_idx);
     let list_find_func_idx = emitter.add_function(list_find_type_idx, list_find_fn);
     emitter.export_function("__aipo_list_find", list_find_func_idx);
     functions.insert(
@@ -2345,10 +2391,11 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         ),
     );
 
-    // Function 11.17: `__aipo_list_sort(list_ptr: i32) -> i32`
-    let list_sort_fn_type = WasmFnType::new(vec![WasmType::I32], vec![WasmType::I32]);
+    // Function 11.17: `__aipo_list_sort(list_ptr: i32, kind: i32) -> i32`
+    let list_sort_fn_type =
+        WasmFnType::new(vec![WasmType::I32, WasmType::I32], vec![WasmType::I32]);
     let list_sort_type_idx = emitter.add_type(list_sort_fn_type.clone());
-    let list_sort_fn = build_list_sort_function();
+    let list_sort_fn = build_list_sort_function(value_cmp_func_idx);
     let list_sort_func_idx = emitter.add_function(list_sort_type_idx, list_sort_fn);
     emitter.export_function("__aipo_list_sort", list_sort_func_idx);
     functions.insert(
@@ -2360,7 +2407,8 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
     let list_sort_by_fn_type =
         WasmFnType::new(vec![WasmType::I32, WasmType::I32], vec![WasmType::I32]);
     let list_sort_by_type_idx = emitter.add_type(list_sort_by_fn_type.clone());
-    let list_sort_by_fn = build_list_sort_by_function(indirect_sigs[&1], env_global);
+    let list_sort_by_fn =
+        build_list_sort_by_function(indirect_sigs[&1], env_global, value_cmp_func_idx);
     let list_sort_by_func_idx = emitter.add_function(list_sort_by_type_idx, list_sort_by_fn);
     emitter.export_function("__aipo_list_sort_by", list_sort_by_func_idx);
     functions.insert(
@@ -6104,7 +6152,7 @@ fn compile_stmts(
                             struct_depth,
                             call_depth,
                         )?;
-                        coerce_type(func, val_ty, WasmType::I64);
+                        emit_to_abi(func, val_ty);
                         func.instruction(&Instruction::Call(dict_set_idx));
                         func.instruction(&Instruction::Drop);
                     } else if matches!(coll_kind, LocalKind::Bytes) {
@@ -6218,7 +6266,7 @@ fn compile_stmts(
                             struct_depth,
                             call_depth,
                         )?;
-                        coerce_type(func, val_ty, WasmType::I64);
+                        emit_to_abi(func, val_ty);
                         func.instruction(&Instruction::Call(list_set_idx));
                         func.instruction(&Instruction::Drop);
                     }
@@ -6627,6 +6675,13 @@ fn compile_stmts(
                         let val_temp = locals["__or_else_temp_1"].0;
 
                         let _ = (string_hash_idx,);
+                        // A Float value lives in the slot as its bit pattern, so the
+                        // read and the write go through the ABI conversion instead of
+                        // treating the slot as an Int.
+                        let value_ty = match &coll_kind {
+                            LocalKind::Dict(_, value) => kind_wasm_type(value),
+                            _ => WasmType::I64,
+                        };
                         // The key pair is `(hash, raw)`: the hash drives lookup, the raw
                         // value is stored beside it so `keys()` can hand it back.
                         let raw_temp = locals["__or_else_temp_2"].0;
@@ -6653,6 +6708,7 @@ fn compile_stmts(
                         func.instruction(&Instruction::LocalGet(dot_temp));
                         func.instruction(&Instruction::LocalGet(key_temp));
                         func.instruction(&Instruction::Call(dict_get_idx));
+                        emit_from_abi(func, value_ty);
 
                         // Compile expr and perform op
                         let expr_ty = compile_expr(
@@ -6671,7 +6727,8 @@ fn compile_stmts(
                             struct_depth,
                             call_depth,
                         )?;
-                        emit_binary_op(func, *op, WasmType::I64, expr_ty, *index_span)?;
+                        emit_binary_op(func, *op, value_ty, expr_ty, *index_span)?;
+                        emit_to_abi(func, value_ty);
                         func.instruction(&Instruction::LocalSet(val_temp));
 
                         // Store new value: the hash and the raw key both go back in.
@@ -6767,6 +6824,12 @@ fn compile_stmts(
                         func.instruction(&Instruction::LocalGet(dot_temp));
                         func.instruction(&Instruction::LocalGet(idx_temp));
                         func.instruction(&Instruction::Call(list_get_idx));
+                        // A Float element occupies the `i64` slot as its bit pattern.
+                        let elem_ty = match &coll_kind {
+                            LocalKind::List(inner) => kind_wasm_type(inner),
+                            _ => WasmType::I64,
+                        };
+                        emit_from_abi(func, elem_ty);
 
                         // Compile expr and perform op
                         let expr_ty = compile_expr(
@@ -6785,7 +6848,8 @@ fn compile_stmts(
                             struct_depth,
                             call_depth,
                         )?;
-                        emit_binary_op(func, *op, WasmType::I64, expr_ty, *index_span)?;
+                        emit_binary_op(func, *op, elem_ty, expr_ty, *index_span)?;
+                        emit_to_abi(func, elem_ty);
                         func.instruction(&Instruction::LocalSet(val_temp));
 
                         // Store new element
@@ -6842,7 +6906,7 @@ fn compile_stmts(
                         if let Some(&(staged, _, _)) =
                             locals.get(&format!("__or_else_temp_{}", call_depth.min(7)))
                         {
-                            coerce_type(func, value_ty, WasmType::I64);
+                            emit_to_abi(func, value_ty);
                             func.instruction(&Instruction::LocalSet(staged));
                             emit_failure_check(
                                 func,
@@ -6851,7 +6915,7 @@ fn compile_stmts(
                                 return_type,
                             );
                             func.instruction(&Instruction::LocalGet(staged));
-                            coerce_type(func, WasmType::I64, value_ty);
+                            emit_from_abi(func, value_ty);
                         }
                     }
                 } else if return_type.is_some() {
@@ -8543,6 +8607,21 @@ fn store_new_cell(
 ///
 /// A call through a dict value or a parameter cannot know the callee's return
 /// kind, so the record answers for it and the print path dispatches at runtime.
+/// The `kind_tag` a collection comparison can use, when the compiler proved one.
+///
+/// Untagged collection elements are raw handles, so a kind this returns `None`
+/// for (List, Dict, Struct, Unknown) has no sound comparison; the dispatch
+/// refuses instead of comparing handles.
+fn comparable_kind_tag(kind: &LocalKind) -> Option<i32> {
+    match kind {
+        LocalKind::Int | LocalKind::Bool | LocalKind::Float | LocalKind::String => {
+            Some(kind_tag(Some(kind)))
+        }
+        LocalKind::Cell(_, inner) => comparable_kind_tag(inner),
+        _ => None,
+    }
+}
+
 fn kind_tag(kind: Option<&LocalKind>) -> i32 {
     match kind {
         Some(LocalKind::Bool) => 1,
@@ -9120,7 +9199,8 @@ fn compile_print_arg(
                     let staged = locals[&format!("__i64_temp_{}", call_depth.min(7))].0;
                     func.instruction(&Instruction::LocalSet(staged));
                     func.instruction(&Instruction::LocalGet(staged));
-                    func.instruction(&Instruction::I64Eqz);
+                    func.instruction(&Instruction::I64Const(crate::runtime::NONE_I64));
+                    func.instruction(&Instruction::I64Eq);
                     func.instruction(&Instruction::If(BlockType::Empty));
                     func.instruction(&Instruction::I32Const(none_ptr));
                     func.instruction(&Instruction::Call(io.print_str_idx));
@@ -9319,7 +9399,9 @@ fn compile_print_list(
 
 /// Emits the rendering of a `Dict` value on top of the stack.
 ///
-/// Canon renders a dict as `{k1: v1, k2: v2}` in insertion order.
+/// The VM renders a dict as `#{k1: v1, k2: v2}` in insertion order, so the
+/// Wasm output carries the `#` too; without it a dict and a struct printed the
+/// same way and the two backends disagreed on `String(dict)`.
 #[allow(clippy::too_many_arguments)]
 fn compile_print_dict(
     func: &mut Function,
@@ -9350,7 +9432,7 @@ fn compile_print_dict(
     func.instruction(&Instruction::Call(dict_len_idx));
     func.instruction(&Instruction::LocalSet(len_slot));
 
-    let open = static_strings.get("{").copied().unwrap_or_default();
+    let open = static_strings.get("#{").copied().unwrap_or_default();
     let close = static_strings.get("}").copied().unwrap_or_default();
     let sep = static_strings.get(", ").copied().unwrap_or_default();
     let colon = static_strings.get(": ").copied().unwrap_or_default();
@@ -9490,7 +9572,7 @@ fn compile_expr(
                 }
             }
             Literal::None => {
-                func.instruction(&Instruction::I64Const(0));
+                func.instruction(&Instruction::I64Const(crate::runtime::NONE_I64));
                 Ok(WasmType::I64)
             }
         },
@@ -9769,10 +9851,16 @@ fn compile_expr(
                     call_depth,
                 )?;
                 if runtime_none_check && narrowed {
-                    // `none` is the zero `i64` sentinel, so the test is "not none".
                     coerce_type(func, left_ty, WasmType::I64);
-                    func.instruction(&Instruction::I64Eqz);
-                    func.instruction(&Instruction::I32Eqz);
+                    if matches!(&kind, LocalKind::Nullable(inner) if matches!(**inner, LocalKind::Int))
+                    {
+                        // An optional Int reserves `i64::MIN` for none; 0 is a value.
+                        func.instruction(&Instruction::I64Const(crate::runtime::NONE_I64));
+                        func.instruction(&Instruction::I64Ne);
+                    } else {
+                        func.instruction(&Instruction::I64Eqz);
+                        func.instruction(&Instruction::I32Eqz);
+                    }
                     return Ok(WasmType::I32);
                 }
                 func.instruction(&Instruction::Drop);
@@ -9861,6 +9949,21 @@ fn compile_expr(
                     Ok(WasmType::I64)
                 }
                 BinaryOp::Mod => {
+                    // Canon's `%` takes two Ints; a Float operand is a type fault.
+                    for operand in [left, right] {
+                        if matches!(
+                            infer_expr_kind(operand, locals, functions, table_indices, anon_map),
+                            LocalKind::Float
+                        ) || statically_not_numeric(&infer_expr_kind(
+                            operand,
+                            locals,
+                            functions,
+                            table_indices,
+                            anon_map,
+                        )) {
+                            crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                        }
+                    }
                     let l_ty = compile_expr(
                         left,
                         func,
@@ -10085,6 +10188,19 @@ fn compile_expr(
                     Ok(target_ty)
                 }
                 BinaryOp::Sub | BinaryOp::Mul => {
+                    // `"ab" * 3` is a VM type fault; subtracting or multiplying
+                    // string handles would print an address instead.
+                    for operand in [left, right] {
+                        if statically_not_numeric(&infer_expr_kind(
+                            operand,
+                            locals,
+                            functions,
+                            table_indices,
+                            anon_map,
+                        )) {
+                            crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                        }
+                    }
                     let target_ty = if left_ty == WasmType::F64 || right_ty == WasmType::F64 {
                         WasmType::F64
                     } else {
@@ -10152,6 +10268,84 @@ fn compile_expr(
                 | BinaryOp::GreaterEqual => {
                     let l_kind = infer_expr_kind(left, locals, functions, table_indices, anon_map);
                     let r_kind = infer_expr_kind(right, locals, functions, table_indices, anon_map);
+                    if matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) {
+                        let none_on_right = matches!(r_kind, LocalKind::None);
+                        let none_on_left = matches!(l_kind, LocalKind::None);
+                        // `none` is a singleton, so a value the compiler proved is
+                        // not optional can only be unequal to it; the raw zero compare
+                        // said `0 == none` was true.
+                        if none_on_left ^ none_on_right {
+                            let other = if none_on_right { left } else { right };
+                            let other_kind = if none_on_right { &l_kind } else { &r_kind };
+                            let optional_int = matches!(
+                                other_kind,
+                                LocalKind::Nullable(inner) if matches!(**inner, LocalKind::Int)
+                            );
+                            let proven_not_none = !optional_int
+                                && !matches!(
+                                    other_kind,
+                                    LocalKind::Unknown | LocalKind::None | LocalKind::Nullable(_)
+                                );
+                            let ty = compile_expr(
+                                other,
+                                func,
+                                locals,
+                                functions,
+                                control_stack,
+                                structs,
+                                static_strings,
+                                table_indices,
+                                anon_map,
+                                indirect_sigs,
+                                alloc_func_idx,
+                                async_helpers,
+                                struct_depth,
+                                call_depth,
+                            )?;
+                            if optional_int {
+                                // The optional Int sentinel; 0 is a real index.
+                                coerce_type(func, ty, WasmType::I64);
+                                func.instruction(&Instruction::I64Const(crate::runtime::NONE_I64));
+                                func.instruction(&Instruction::I64Eq);
+                            } else if proven_not_none {
+                                func.instruction(&Instruction::Drop);
+                                func.instruction(&Instruction::I32Const(0));
+                            } else {
+                                // Every other optional is a null pointer (0), so the
+                                // test happens in the value's own width. Comparing in
+                                // `i64` made a widened pointer miss the sentinel.
+                                match ty {
+                                    WasmType::F64 => {
+                                        func.instruction(&Instruction::F64Const(0.0.into()));
+                                        func.instruction(&Instruction::F64Eq);
+                                    }
+                                    WasmType::I32 => {
+                                        func.instruction(&Instruction::I32Eqz);
+                                    }
+                                    WasmType::I64 => {
+                                        // A parameter local widened to `i64` holds
+                                        // `none` either as zero or as the sentinel,
+                                        // depending on where the value came from.
+                                        let scratch =
+                                            locals[&format!("__i64_temp_{}", call_depth.min(7))].0;
+                                        func.instruction(&Instruction::LocalSet(scratch));
+                                        func.instruction(&Instruction::LocalGet(scratch));
+                                        func.instruction(&Instruction::I64Eqz);
+                                        func.instruction(&Instruction::LocalGet(scratch));
+                                        func.instruction(&Instruction::I64Const(
+                                            crate::runtime::NONE_I64,
+                                        ));
+                                        func.instruction(&Instruction::I64Eq);
+                                        func.instruction(&Instruction::I32Or);
+                                    }
+                                }
+                            }
+                            if *op == BinaryOp::NotEqual {
+                                func.instruction(&Instruction::I32Eqz);
+                            }
+                            return Ok(WasmType::I32);
+                        }
+                    }
                     if matches!(l_kind, LocalKind::String)
                         && matches!(r_kind, LocalKind::String)
                         && matches!(op, BinaryOp::Equal | BinaryOp::NotEqual)
@@ -10195,6 +10389,64 @@ fn compile_expr(
                         if *op == BinaryOp::NotEqual {
                             func.instruction(&Instruction::I32Eqz);
                         }
+                        return Ok(WasmType::I32);
+                    }
+
+                    // String order is byte order; comparing the two handles as
+                    // integers ordered them by allocation address.
+                    if matches!(l_kind, LocalKind::String)
+                        && matches!(r_kind, LocalKind::String)
+                        && matches!(
+                            op,
+                            BinaryOp::Less
+                                | BinaryOp::LessEqual
+                                | BinaryOp::Greater
+                                | BinaryOp::GreaterEqual
+                        )
+                    {
+                        let (str_cmp_idx, _, _) = functions["__aipo_str_cmp"];
+                        let l_ty = compile_expr(
+                            left,
+                            func,
+                            locals,
+                            functions,
+                            control_stack,
+                            structs,
+                            static_strings,
+                            table_indices,
+                            anon_map,
+                            indirect_sigs,
+                            alloc_func_idx,
+                            async_helpers,
+                            struct_depth,
+                            call_depth,
+                        )?;
+                        coerce_type(func, l_ty, WasmType::I32);
+                        let r_ty = compile_expr(
+                            right,
+                            func,
+                            locals,
+                            functions,
+                            control_stack,
+                            structs,
+                            static_strings,
+                            table_indices,
+                            anon_map,
+                            indirect_sigs,
+                            alloc_func_idx,
+                            async_helpers,
+                            struct_depth,
+                            call_depth,
+                        )?;
+                        coerce_type(func, r_ty, WasmType::I32);
+                        func.instruction(&Instruction::Call(str_cmp_idx));
+                        func.instruction(&Instruction::I32Const(0));
+                        match op {
+                            BinaryOp::Less => func.instruction(&Instruction::I32LtS),
+                            BinaryOp::LessEqual => func.instruction(&Instruction::I32LeS),
+                            BinaryOp::Greater => func.instruction(&Instruction::I32GtS),
+                            _ => func.instruction(&Instruction::I32GeS),
+                        };
                         return Ok(WasmType::I32);
                     }
 
@@ -11611,9 +11863,10 @@ fn compile_expr(
                             coerce_type(func, needle_ty, WasmType::I32);
                             let (idx, _, _) = functions["__aipo_str_find"];
                             func.instruction(&Instruction::Call(idx));
-                            // `find` answers the `none` sentinel when absent.
-                            func.instruction(&Instruction::I64Eqz);
-                            func.instruction(&Instruction::I32Eqz);
+                            // `find` answers the `none` sentinel when absent; a match
+                            // at position 0 is still a match.
+                            func.instruction(&Instruction::I64Const(0));
+                            func.instruction(&Instruction::I64GeS);
                             return Ok(WasmType::I32);
                         }
                         _ => {
@@ -12169,7 +12422,7 @@ fn compile_expr(
                             struct_depth + 1,
                             call_depth,
                         )?;
-                        coerce_type(func, arg_ty, WasmType::I64);
+                        emit_to_abi(func, arg_ty);
                         func.instruction(&Instruction::I64Store(MemArg {
                             offset: (8 + i * 8) as u64,
                             align: 3,
@@ -12396,7 +12649,7 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
-                    coerce_type(func, val_ty, WasmType::I64);
+                    emit_to_abi(func, val_ty);
                     func.instruction(&Instruction::Call(list_add_idx));
                     return Ok(WasmType::I64);
                 }
@@ -12481,6 +12734,26 @@ fn compile_expr(
                     && args.len() == 1
                 {
                     let (list_contains_idx, _, _) = functions["__aipo_list_contains"];
+                    let elem_kind = match &receiver_kind {
+                        LocalKind::List(element) => (**element).clone(),
+                        _ => LocalKind::Unknown,
+                    };
+                    let elem_tag = comparable_kind_tag(&elem_kind);
+                    let value_tag = comparable_kind_tag(&infer_expr_kind(
+                        &args[0].value,
+                        locals,
+                        functions,
+                        table_indices,
+                        anon_map,
+                    ));
+                    let (Some(elem_tag), Some(value_tag)) = (elem_tag, value_tag) else {
+                        return Err(WasmCompileError::UnsupportedExpr {
+                            message: "Wasm cannot prove the element kind of `contains`; \
+                                      use --engine=vm"
+                                .into(),
+                            span: *span,
+                        });
+                    };
                     let r_ty = compile_expr(
                         receiver,
                         func,
@@ -12514,7 +12787,9 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
-                    coerce_type(func, val_ty, WasmType::I64);
+                    emit_to_abi(func, val_ty);
+                    func.instruction(&Instruction::I32Const(elem_tag));
+                    func.instruction(&Instruction::I32Const(value_tag));
                     func.instruction(&Instruction::Call(list_contains_idx));
                     return Ok(WasmType::I32);
                 }
@@ -12573,7 +12848,7 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
-                    coerce_type(func, val_ty, WasmType::I64);
+                    emit_to_abi(func, val_ty);
                     func.instruction(&Instruction::Call(list_insert_idx));
                     return Ok(WasmType::I64);
                 }
@@ -12649,6 +12924,26 @@ fn compile_expr(
                     && args.len() == 1
                 {
                     let (list_remove_idx, _, _) = functions["__aipo_list_remove"];
+                    let elem_kind = match &receiver_kind {
+                        LocalKind::List(element) => (**element).clone(),
+                        _ => LocalKind::Unknown,
+                    };
+                    let elem_tag = comparable_kind_tag(&elem_kind);
+                    let value_tag = comparable_kind_tag(&infer_expr_kind(
+                        &args[0].value,
+                        locals,
+                        functions,
+                        table_indices,
+                        anon_map,
+                    ));
+                    let (Some(elem_tag), Some(value_tag)) = (elem_tag, value_tag) else {
+                        return Err(WasmCompileError::UnsupportedExpr {
+                            message: "Wasm cannot prove the element kind of `remove`; \
+                                      use --engine=vm"
+                                .into(),
+                            span: *span,
+                        });
+                    };
                     let r_ty = compile_expr(
                         receiver,
                         func,
@@ -12682,7 +12977,9 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
-                    coerce_type(func, val_ty, WasmType::I64);
+                    emit_to_abi(func, val_ty);
+                    func.instruction(&Instruction::I32Const(elem_tag));
+                    func.instruction(&Instruction::I32Const(value_tag));
                     func.instruction(&Instruction::Call(list_remove_idx));
                     return Ok(WasmType::I64);
                 }
@@ -12720,6 +13017,26 @@ fn compile_expr(
                     } else {
                         functions["__aipo_list_find"].0
                     };
+                    let elem_kind = match &receiver_kind {
+                        LocalKind::List(element) => (**element).clone(),
+                        _ => LocalKind::Unknown,
+                    };
+                    let elem_tag = comparable_kind_tag(&elem_kind);
+                    let value_tag = comparable_kind_tag(&infer_expr_kind(
+                        &args[0].value,
+                        locals,
+                        functions,
+                        table_indices,
+                        anon_map,
+                    ));
+                    let (Some(elem_tag), Some(value_tag)) = (elem_tag, value_tag) else {
+                        return Err(WasmCompileError::UnsupportedExpr {
+                            message: "Wasm cannot prove the element kind of `count`/`find`; \
+                                      use --engine=vm"
+                                .into(),
+                            span: *span,
+                        });
+                    };
                     let r_ty = compile_expr(
                         receiver,
                         func,
@@ -12753,7 +13070,9 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
-                    coerce_type(func, val_ty, WasmType::I64);
+                    emit_to_abi(func, val_ty);
+                    func.instruction(&Instruction::I32Const(elem_tag));
+                    func.instruction(&Instruction::I32Const(value_tag));
                     func.instruction(&Instruction::Call(helper_idx));
                     return Ok(WasmType::I64);
                 }
@@ -12876,6 +13195,18 @@ fn compile_expr(
                 {
                     let (list_sort_idx, _, _) = functions["__aipo_list_sort"];
                     let (list_slice_idx, _, _) = functions["__aipo_list_slice"];
+                    let elem_kind = match &receiver_kind {
+                        LocalKind::List(element) => (**element).clone(),
+                        _ => LocalKind::Unknown,
+                    };
+                    let Some(elem_tag) = comparable_kind_tag(&elem_kind) else {
+                        return Err(WasmCompileError::UnsupportedExpr {
+                            message: "Wasm cannot prove the element kind of `list.sort`; \
+                                      use --engine=vm"
+                                .into(),
+                            span: *span,
+                        });
+                    };
                     let r_ty = compile_expr(
                         receiver,
                         func,
@@ -12898,6 +13229,7 @@ fn compile_expr(
                     func.instruction(&Instruction::I32Const(0));
                     func.instruction(&Instruction::I32Const(i32::MAX));
                     func.instruction(&Instruction::Call(list_slice_idx));
+                    func.instruction(&Instruction::I32Const(elem_tag));
                     func.instruction(&Instruction::Call(list_sort_idx));
                     return Ok(WasmType::I32);
                 }
@@ -14261,7 +14593,7 @@ fn compile_expr(
                     struct_depth + 1,
                     call_depth,
                 )?;
-                coerce_type(func, val_ty, WasmType::I64);
+                emit_to_abi(func, val_ty);
                 func.instruction(&Instruction::Call(dict_set_idx));
                 func.instruction(&Instruction::Drop);
             }
@@ -14926,7 +15258,7 @@ fn compile_expr(
                 struct_depth,
                 call_depth,
             )?;
-            coerce_type(func, l_ty, WasmType::I64);
+            emit_to_abi(func, l_ty);
 
             // Save the primary value, then branch on the failure flag.
             func.instruction(&Instruction::LocalSet(
@@ -14954,7 +15286,7 @@ fn compile_expr(
                 struct_depth,
                 call_depth,
             )?;
-            coerce_type(func, r_ty, WasmType::I64);
+            emit_to_abi(func, r_ty);
 
             func.instruction(&Instruction::Else);
             // No failure: use the saved primary value.
@@ -14963,8 +15295,10 @@ fn compile_expr(
             ));
             func.instruction(&Instruction::End);
 
-            // Both branches produced i64; narrow to the inferred result type.
-            coerce_type(func, WasmType::I64, result_ty);
+            // Both branches produced i64; narrow to the inferred result type. The
+            // staging slot holds an `f64` as its bit pattern, so this is a
+            // reinterpretation, not a numeric cast.
+            emit_from_abi(func, result_ty);
             Ok(result_ty)
         }
         HirExpr::List(elements, _span) => {
@@ -15023,7 +15357,7 @@ fn compile_expr(
                     struct_depth + 1,
                     call_depth,
                 )?;
-                coerce_type(func, val_ty, WasmType::I64);
+                emit_to_abi(func, val_ty);
                 func.instruction(&Instruction::Call(list_set_idx));
                 func.instruction(&Instruction::Drop);
             }
@@ -15152,9 +15486,10 @@ fn compile_expr(
                     LocalKind::Dict(_, value) => kind_wasm_type(value),
                     _ => WasmType::I64,
                 };
-                if value_ty != WasmType::I64 {
-                    coerce_type(func, WasmType::I64, value_ty);
-                }
+                // The slot holds the value's bit pattern, so widening is a
+                // reinterpretation (`F64ReinterpretI64`), not a numeric cast:
+                // `F64ConvertI64S` read 1.5's bits as a huge integer.
+                emit_from_abi(func, value_ty);
                 return Ok(value_ty);
             }
 
@@ -15501,9 +15836,7 @@ fn compile_expr(
                 LocalKind::List(element) => kind_wasm_type(element),
                 _ => WasmType::I64,
             };
-            if element_ty != WasmType::I64 {
-                coerce_type(func, WasmType::I64, element_ty);
-            }
+            emit_from_abi(func, element_ty);
             Ok(element_ty)
         }
         HirExpr::Try(inner, _) => {
@@ -15562,7 +15895,7 @@ fn compile_expr(
                 struct_depth,
                 call_depth + 1,
             )?;
-            coerce_type(func, inner_ty, WasmType::I64);
+            emit_to_abi(func, inner_ty);
             func.instruction(&Instruction::LocalSet(temp));
             emit_failure_check(
                 func,

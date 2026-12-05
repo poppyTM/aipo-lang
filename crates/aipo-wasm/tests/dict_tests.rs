@@ -268,3 +268,21 @@ fn count_twenty() -> Int {
         .expect("exported `count_twenty`");
     assert_eq!(f.call(&mut store, ()).unwrap(), 20);
 }
+
+#[test]
+fn test_dict_float_values_keep_their_value() {
+    let code = r#"
+fn stored_float() -> Float {
+  let d = { "a": 1.5 }
+  d["b"] = 2.5
+  d["a"] += 1.0
+  return d["a"] + d["b"]
+}
+"#;
+    let (mut store, instance) = instantiate_aipo(code);
+    let f = instance
+        .get_typed_func::<(), f64>(&mut store, "stored_float")
+        .expect("stored_float");
+
+    assert_eq!(f.call(&mut store, ()).unwrap(), 5.0);
+}

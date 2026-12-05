@@ -1,7 +1,7 @@
 # Matriz de suporte por backend
 
 **Status:** evidência operacional, não certificação universal.
-**Data da medição:** 2026-12-04.
+**Data da medição:** 2026-12-05.
 **Fonte:** `aipo plan`, `aipo check --wasm`, `aipo run --engine=vm|reg`, `cargo test --workspace` e corpus `docs/conformance/`.
 
 ## Como ler
@@ -78,6 +78,21 @@ coleção iterada, struct conhecido contra interface, e o conjunto de tipos que 
 guardar em cada retorno. O que depende de identidade de runtime (mutação por chamada
 indireta, ciclo construído em tempo de execução) continua sendo verificado pela VM, não pelo
 Wasm.
+
+Divergências conhecidas fora do corpus, todas declaradas ou restritas:
+
+| Situação | VM | WebAssembly |
+| --- | --- | --- |
+| `dict.get(k)` | devolve o valor ou `none` | recusa na compilação: o slot `i64` não separa `none` de um `0` guardado |
+| `same(a, b)` | identidade de referência | recusa na compilação: prelude não implementado no Wasm |
+| `xs.len` sem chamada | valor de método; imprime `<fn len>` | lê a contagem; guardar e chamar (`let f = xs.len; f()`) cai em trap — `xs.len()` funciona |
+| `or_else` com operandos de tipos diferentes | aceita; o fallback só roda em falha | recusa na compilação: um único tipo de resultado no slot |
+| mensagem de um trap | texto específico da operação | código `AIPO_RT_*` igual; o texto pode ser o genérico `type mismatch` |
+
+Um `Int?` no Wasm usa `i64::MIN` como sentinela de `none`, porque `Int` é limitado a
+±(2^53−1) e `0` é um índice válido: `string.find("abc", "a")` responde `0`, e a ausência
+responde o sentinela, que o `io.println` tipado imprime como `none`. Não troque esse
+sentinela por zero.
 
 ## Outros subsistemas
 

@@ -20,10 +20,10 @@ pub(super) fn annotated_kind(
             }),
             structs,
         );
-        return match inner {
-            LocalKind::Unknown => LocalKind::Unknown,
-            other => LocalKind::Nullable(Box::new(other)),
-        };
+        // A `T?` whose `T` the backend cannot name (an interface, say) is still
+        // optional: dropping the wrapper let a call-site hint rewrite it as a
+        // plain struct, so `x == none` was statically false.
+        return LocalKind::Nullable(Box::new(inner));
     }
     match annotation.name.as_str() {
         "Int" => LocalKind::Int,
@@ -384,6 +384,11 @@ pub(super) fn infer_expr_kind(
             }
         }
         HirExpr::Binary(BinaryOp::Range, ..) => LocalKind::Range,
+        // `or_else` only substitutes on a pending failure, so a successful left
+        // operand decides the kind (including the `none` singleton).
+        HirExpr::OrElse(left, _, _) => {
+            infer_expr_kind(left, locals, functions, table_indices, anon_map)
+        }
         HirExpr::List(items, _) => {
             // The whole literal witnesses the element kind, not just its first entry:
             // an empty list leaves it unknown, and a later `[] + [row]` has to recover
@@ -660,6 +665,7 @@ pub(super) fn infer_expr_kind(
                             | "starts_with"
                             | "ends_with"
                             | "is_match"
+                            | "remove"
                     )
                 {
                     return LocalKind::Bool;
@@ -1944,7 +1950,7 @@ pub(super) fn collect_program_strings(
     // `task.timeout` raises `Failure("timeout")` when the deadline passes.
     add_static_string("timeout", static_strings, data_segments, next_offset);
     // Collection rendering punctuation, shared by every shape that prints them.
-    for punctuation in ["[", "]", ", ", "{", "}", ": "] {
+    for punctuation in ["[", "]", ", ", "#{", "{", "}", ": "] {
         add_static_string(punctuation, static_strings, data_segments, next_offset);
     }
 }

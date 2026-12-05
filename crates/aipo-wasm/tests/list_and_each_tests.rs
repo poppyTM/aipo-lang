@@ -323,7 +323,12 @@ fn find_two() -> Int {
   return xs.find(2)
 }
 
-fn find_missing() -> Int {
+fn find_first() -> Int? {
+  let xs = [3, 1, 2]
+  return xs.find(3)
+}
+
+fn find_missing() -> Int? {
   let xs = [3, 1, 2]
   return xs.find(9)
 }
@@ -341,6 +346,9 @@ fn reverse_first() -> Int {
     let find = instance
         .get_typed_func::<(), i64>(&mut store, "find_two")
         .expect("find");
+    let first = instance
+        .get_typed_func::<(), i64>(&mut store, "find_first")
+        .expect("first");
     let missing = instance
         .get_typed_func::<(), i64>(&mut store, "find_missing")
         .expect("missing");
@@ -350,7 +358,9 @@ fn reverse_first() -> Int {
 
     assert_eq!(count.call(&mut store, ()).unwrap(), 2);
     assert_eq!(find.call(&mut store, ()).unwrap(), 2);
-    assert_eq!(missing.call(&mut store, ()).unwrap(), -1);
+    // A match at index 0 is 0, so absence carries its own sentinel.
+    assert_eq!(first.call(&mut store, ()).unwrap(), 0);
+    assert_eq!(missing.call(&mut store, ()).unwrap(), i64::MIN);
     assert_eq!(reverse.call(&mut store, ()).unwrap(), 3);
 }
 
@@ -466,4 +476,59 @@ fn mark_score() -> Int {
         .expect("exported `mark_score`");
 
     assert_eq!(f.call(&mut store, ()).unwrap(), 13);
+}
+
+#[test]
+fn test_list_float_elements_keep_their_value() {
+    let code = r#"
+fn mutated_sum() -> Float {
+  let xs = [1.5, 0.5]
+  xs[0] = 2.5
+  xs.insert(0, 0.25)
+  xs[1] += 1.0
+  return xs[0] + xs[1]
+}
+
+fn sorted_first() -> Float {
+  let xs = [2.5, 0.5, 1.5]
+  return xs.sort()[0]
+}
+"#;
+    let (mut store, instance) = instantiate_aipo(code);
+    let mutated = instance
+        .get_typed_func::<(), f64>(&mut store, "mutated_sum")
+        .expect("mutated_sum");
+    let sorted = instance
+        .get_typed_func::<(), f64>(&mut store, "sorted_first")
+        .expect("sorted_first");
+
+    // A value slot stores an `f64` as its bit pattern, so truncating to Int
+    // here would have turned 0.25 into 0 and 2.5 into 2.
+    assert_eq!(mutated.call(&mut store, ()).unwrap(), 3.75);
+    assert_eq!(sorted.call(&mut store, ()).unwrap(), 0.5);
+}
+
+#[test]
+fn test_list_find_sentinel_separates_zero_from_absent() {
+    let code = r#"
+fn found_at_zero() -> Bool {
+  let xs = ["ab", "cd"]
+  return xs.find("ab") == none
+}
+
+fn missing() -> Bool {
+  let xs = ["ab", "cd"]
+  return xs.find("zz") == none
+}
+"#;
+    let (mut store, instance) = instantiate_aipo(code);
+    let at_zero = instance
+        .get_typed_func::<(), i32>(&mut store, "found_at_zero")
+        .expect("found_at_zero");
+    let absent = instance
+        .get_typed_func::<(), i32>(&mut store, "missing")
+        .expect("missing");
+
+    assert_eq!(at_zero.call(&mut store, ()).unwrap(), 0);
+    assert_eq!(absent.call(&mut store, ()).unwrap(), 1);
 }

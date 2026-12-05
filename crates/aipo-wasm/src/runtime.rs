@@ -13,6 +13,12 @@ use wasm_encoder::{BlockType, Function, Instruction, MemArg, ValType};
 ///
 /// Globals 0-4 are the heap pointer, virtual clock, failure status, failure
 /// message and closure environment; the compiler publishes this one as global 5.
+/// The `none` sentinel for an optional `Int`.
+///
+/// `Int` is capped at ±(2^53 - 1), so `i64::MIN` cannot be a real value and is
+/// free to mean `none`. Zero is not free: `string.find("abc", "a")` answers 0.
+pub(super) const NONE_I64: i64 = i64::MIN;
+
 pub(super) const PANIC_GLOBAL: u32 = 5;
 
 pub(super) const PANIC_INDEX: i32 = 1;
@@ -960,7 +966,7 @@ pub(super) fn build_dict_remove_function() -> Function {
     func.instruction(&Instruction::I32GeS);
     func.instruction(&Instruction::BrIf(1));
 
-    // entry_addr = dict + 8 + index * 16
+    // entry_addr = dict + 8 + index * 24
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::LocalGet(2));
     func.instruction(&Instruction::I32Const(24));
@@ -989,8 +995,8 @@ pub(super) fn build_dict_remove_function() -> Function {
     func.instruction(&Instruction::I32GeS);
     func.instruction(&Instruction::BrIf(1));
 
-    // copy entry j+1 key to entry j key
-    // dest = dict + 8 + j*16
+    // copy entry j+1 hash to entry j hash
+    // dest = dict + 8 + j*24
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::I32Const(24));
@@ -998,7 +1004,7 @@ pub(super) fn build_dict_remove_function() -> Function {
     func.instruction(&Instruction::I32Add);
     func.instruction(&Instruction::I32Const(8));
     func.instruction(&Instruction::I32Add);
-    // src key = dict + 8 + (j+1)*16
+    // src hash = dict + 8 + (j+1)*24
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::I32Const(1));
@@ -1019,20 +1025,60 @@ pub(super) fn build_dict_remove_function() -> Function {
         memory_index: 0,
     }));
 
-    // copy entry j+1 value to entry j value
+    // copy entry j+1 raw key to entry j raw key
+    // dest = dict + 8 + j*24 + 8
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::I32Const(24));
     func.instruction(&Instruction::I32Mul);
     func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::I32Const(16));
+    func.instruction(&Instruction::I32Const(8));
     func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Const(8));
+    func.instruction(&Instruction::I32Add);
+    // src raw key = dict + 8 + (j+1)*24 + 8
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::I32Add);
     func.instruction(&Instruction::I32Const(24));
     func.instruction(&Instruction::I32Mul);
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Const(8));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Const(8));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I64Load(MemArg {
+        offset: 0,
+        align: 3,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::I64Store(MemArg {
+        offset: 0,
+        align: 3,
+        memory_index: 0,
+    }));
+
+    // copy entry j+1 value to entry j value
+    // dest = dict + 8 + j*24 + 16
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::I32Const(24));
+    func.instruction(&Instruction::I32Mul);
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Const(8));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Const(16));
+    func.instruction(&Instruction::I32Add);
+    // src = dict + 8 + (j+1)*24 + 16
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Const(24));
+    func.instruction(&Instruction::I32Mul);
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Const(8));
     func.instruction(&Instruction::I32Add);
     func.instruction(&Instruction::I32Const(16));
     func.instruction(&Instruction::I32Add);
@@ -1685,63 +1731,46 @@ pub(super) fn build_list_add_function(alloc_func_idx: u32) -> Function {
     func
 }
 
-/// Builds `__aipo_list_contains(list_ptr: i32, value: i64) -> i32`.
-pub(super) fn build_list_contains_function() -> Function {
+/// Builds `__aipo_list_contains(list_ptr: i32, value: i64, elem_kind: i32, value_kind: i32) -> i32`.
+pub(super) fn build_list_contains_function(value_eq_idx: u32) -> Function {
+    // params: 0=list, 1=value, 2=elem_kind, 3=value_kind
+    // locals: 4=buf, 5=len, 6=i
     let mut func = Function::new([(3, ValType::I32)]);
-    // local 0: handle_ptr
-    // local 1: value
-    // local 2: buf_ptr
-    // local 3: len
-    // local 4: i
 
-    // buf_ptr = i32.load(handle_ptr + 0)
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
         align: 2,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalSet(2));
-
-    // len = i32.load(buf_ptr + 0)
-    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
         align: 2,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalSet(3));
+    func.instruction(&Instruction::LocalSet(5));
 
     func.instruction(&Instruction::I32Const(0));
-    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalSet(6));
     func.instruction(&Instruction::Block(BlockType::Empty));
     func.instruction(&Instruction::Loop(BlockType::Empty));
-    func.instruction(&Instruction::LocalGet(4));
-    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(6));
+    func.instruction(&Instruction::LocalGet(5));
     func.instruction(&Instruction::I32GeS);
     func.instruction(&Instruction::BrIf(1));
 
-    func.instruction(&Instruction::LocalGet(2));
-    func.instruction(&Instruction::LocalGet(4));
-    func.instruction(&Instruction::I32Const(3));
-    func.instruction(&Instruction::I32Shl);
-    func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::I64Load(MemArg {
-        offset: 8,
-        align: 3,
-        memory_index: 0,
-    }));
-    func.instruction(&Instruction::LocalGet(1));
-    func.instruction(&Instruction::I64Eq);
+    emit_elem_eq(&mut func, 4, 6, 1, 2, 3, value_eq_idx);
     func.instruction(&Instruction::If(BlockType::Empty));
     func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::Return);
     func.instruction(&Instruction::End);
 
-    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::LocalGet(6));
     func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalSet(6));
     func.instruction(&Instruction::Br(0));
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::End);
@@ -2010,177 +2039,159 @@ pub(super) fn build_list_remove_at_function() -> Function {
     func
 }
 
-/// Builds `__aipo_list_remove(list_ptr: i32, value: i64) -> i64`.
-pub(super) fn build_list_remove_function(list_remove_at_idx: u32) -> Function {
+/// Builds `__aipo_list_remove(list_ptr: i32, value: i64, elem_kind: i32, value_kind: i32) -> i64`.
+pub(super) fn build_list_remove_function(list_remove_at_idx: u32, value_eq_idx: u32) -> Function {
+    // params: 0=list, 1=value, 2=elem_kind, 3=value_kind
+    // locals: 4=buf, 5=len, 6=i
     let mut func = Function::new([(3, ValType::I32)]);
-    // local 0: handle_ptr
-    // local 1: value
-    // local 2: buf_ptr
-    // local 3: len
-    // local 4: i
+
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
         align: 2,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalSet(2));
-    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
         align: 2,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalSet(3));
+    func.instruction(&Instruction::LocalSet(5));
+
     func.instruction(&Instruction::I32Const(0));
-    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalSet(6));
     func.instruction(&Instruction::Block(BlockType::Empty));
     func.instruction(&Instruction::Loop(BlockType::Empty));
-    func.instruction(&Instruction::LocalGet(4));
-    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(6));
+    func.instruction(&Instruction::LocalGet(5));
     func.instruction(&Instruction::I32GeS);
     func.instruction(&Instruction::BrIf(1));
-    func.instruction(&Instruction::LocalGet(2));
-    func.instruction(&Instruction::LocalGet(4));
-    func.instruction(&Instruction::I32Const(3));
-    func.instruction(&Instruction::I32Shl);
-    func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::I64Load(MemArg {
-        offset: 8,
-        align: 3,
-        memory_index: 0,
-    }));
-    func.instruction(&Instruction::LocalGet(1));
-    func.instruction(&Instruction::I64Eq);
+
+    emit_elem_eq(&mut func, 4, 6, 1, 2, 3, value_eq_idx);
     func.instruction(&Instruction::If(BlockType::Empty));
     func.instruction(&Instruction::LocalGet(0));
-    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::LocalGet(6));
     func.instruction(&Instruction::Call(list_remove_at_idx));
+    func.instruction(&Instruction::Drop);
+    // `list.remove` answers whether the element was present, like `dict.remove`.
+    func.instruction(&Instruction::I64Const(1));
     func.instruction(&Instruction::Return);
     func.instruction(&Instruction::End);
-    func.instruction(&Instruction::LocalGet(4));
+
+    func.instruction(&Instruction::LocalGet(6));
     func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalSet(6));
     func.instruction(&Instruction::Br(0));
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::End);
+
     func.instruction(&Instruction::I64Const(0));
     func.instruction(&Instruction::End);
     func
 }
 
-/// Builds `__aipo_list_count(list_ptr: i32, value: i64) -> i64`.
-pub(super) fn build_list_count_function() -> Function {
+/// Builds `__aipo_list_count(list_ptr: i32, value: i64, elem_kind: i32, value_kind: i32) -> i64`.
+pub(super) fn build_list_count_function(value_eq_idx: u32) -> Function {
+    // params: 0=list, 1=value, 2=elem_kind, 3=value_kind
+    // locals: 4=buf, 5=len, 6=i, 7=count
     let mut func = Function::new([(3, ValType::I32), (1, ValType::I64)]);
+
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
         align: 2,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalSet(2));
-    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
         align: 2,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalSet(3));
-    func.instruction(&Instruction::I32Const(0));
-    func.instruction(&Instruction::LocalSet(4));
-    func.instruction(&Instruction::I64Const(0));
     func.instruction(&Instruction::LocalSet(5));
+
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::LocalSet(6));
+    func.instruction(&Instruction::I64Const(0));
+    func.instruction(&Instruction::LocalSet(7));
     func.instruction(&Instruction::Block(BlockType::Empty));
     func.instruction(&Instruction::Loop(BlockType::Empty));
-    func.instruction(&Instruction::LocalGet(4));
-    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(6));
+    func.instruction(&Instruction::LocalGet(5));
     func.instruction(&Instruction::I32GeS);
     func.instruction(&Instruction::BrIf(1));
-    func.instruction(&Instruction::LocalGet(2));
-    func.instruction(&Instruction::LocalGet(4));
-    func.instruction(&Instruction::I32Const(3));
-    func.instruction(&Instruction::I32Shl);
-    func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::I64Load(MemArg {
-        offset: 8,
-        align: 3,
-        memory_index: 0,
-    }));
-    func.instruction(&Instruction::LocalGet(1));
-    func.instruction(&Instruction::I64Eq);
+
+    emit_elem_eq(&mut func, 4, 6, 1, 2, 3, value_eq_idx);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::LocalGet(5));
+    func.instruction(&Instruction::LocalGet(7));
     func.instruction(&Instruction::I64Const(1));
     func.instruction(&Instruction::I64Add);
-    func.instruction(&Instruction::LocalSet(5));
+    func.instruction(&Instruction::LocalSet(7));
     func.instruction(&Instruction::End);
-    func.instruction(&Instruction::LocalGet(4));
+
+    func.instruction(&Instruction::LocalGet(6));
     func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalSet(6));
     func.instruction(&Instruction::Br(0));
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::End);
-    func.instruction(&Instruction::LocalGet(5));
+
+    func.instruction(&Instruction::LocalGet(7));
     func.instruction(&Instruction::End);
     func
 }
 
-/// Builds `__aipo_list_find(list_ptr: i32, value: i64) -> i64`.
-pub(super) fn build_list_find_function() -> Function {
+/// Builds `__aipo_list_find(list_ptr: i32, value: i64, elem_kind: i32, value_kind: i32) -> i64`.
+pub(super) fn build_list_find_function(value_eq_idx: u32) -> Function {
+    // params: 0=list, 1=value, 2=elem_kind, 3=value_kind
+    // locals: 4=buf, 5=len, 6=i
     let mut func = Function::new([(3, ValType::I32)]);
-    // local 0: handle, local 1: value, local 2: buf, local 3: len, local 4: i
+
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
         align: 2,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalSet(2));
-    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
         align: 2,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalSet(3));
+    func.instruction(&Instruction::LocalSet(5));
+
     func.instruction(&Instruction::I32Const(0));
-    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalSet(6));
     func.instruction(&Instruction::Block(BlockType::Empty));
     func.instruction(&Instruction::Loop(BlockType::Empty));
-    func.instruction(&Instruction::LocalGet(4));
-    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(6));
+    func.instruction(&Instruction::LocalGet(5));
     func.instruction(&Instruction::I32GeS);
+    func.instruction(&Instruction::BrIf(1));
+
+    emit_elem_eq(&mut func, 4, 6, 1, 2, 3, value_eq_idx);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::I64Const(-1));
-    func.instruction(&Instruction::Return);
-    func.instruction(&Instruction::End);
-    func.instruction(&Instruction::LocalGet(2));
-    func.instruction(&Instruction::LocalGet(4));
-    func.instruction(&Instruction::I32Const(3));
-    func.instruction(&Instruction::I32Shl);
-    func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::I64Load(MemArg {
-        offset: 8,
-        align: 3,
-        memory_index: 0,
-    }));
-    func.instruction(&Instruction::LocalGet(1));
-    func.instruction(&Instruction::I64Eq);
-    func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::LocalGet(6));
     func.instruction(&Instruction::I64ExtendI32S);
     func.instruction(&Instruction::Return);
     func.instruction(&Instruction::End);
-    func.instruction(&Instruction::LocalGet(4));
+
+    func.instruction(&Instruction::LocalGet(6));
     func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalSet(6));
     func.instruction(&Instruction::Br(0));
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::End);
-    func.instruction(&Instruction::I64Const(-1));
+
+    func.instruction(&Instruction::I64Const(NONE_I64));
     func.instruction(&Instruction::End);
     func
 }
@@ -2445,39 +2456,38 @@ pub(super) fn build_list_filter_function(
     func
 }
 
-/// Builds `__aipo_list_sort(list_ptr: i32) -> i32` (signed i64 insertion sort).
-pub(super) fn build_list_sort_function() -> Function {
+/// Builds `__aipo_list_sort(list_ptr: i32, kind: i32) -> i32` (stable insertion sort).
+///
+/// `kind` is the element kind the compiler proved; the comparison goes through
+/// `__aipo_value_cmp`, so strings order byte-wise and floats numerically.
+pub(super) fn build_list_sort_function(value_cmp_idx: u32) -> Function {
+    // params: 0=list, 1=kind
+    // locals: 2=buf, 3=len, 4=i, 5=j, 6=key
     let mut func = Function::new([(4, ValType::I32), (1, ValType::I64)]);
-    // local 0: list
-    // local 1: buf
-    // local 2: len
-    // local 3: i
-    // local 4: j
-    // local 5: key
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
         align: 2,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalSet(1));
-    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::LocalSet(2));
+    func.instruction(&Instruction::LocalGet(2));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
         align: 2,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalSet(2));
-    func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::LocalSet(3));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::LocalSet(4));
     func.instruction(&Instruction::Block(BlockType::Empty));
     func.instruction(&Instruction::Loop(BlockType::Empty));
+    func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::LocalGet(3));
-    func.instruction(&Instruction::LocalGet(2));
     func.instruction(&Instruction::I32GeS);
     func.instruction(&Instruction::BrIf(1));
-    func.instruction(&Instruction::LocalGet(1));
-    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::I32Const(3));
     func.instruction(&Instruction::I32Shl);
     func.instruction(&Instruction::I32Add);
@@ -2486,19 +2496,20 @@ pub(super) fn build_list_sort_function() -> Function {
         align: 3,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalSet(5));
-    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalSet(6));
+    func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::I32Sub);
-    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalSet(5));
     func.instruction(&Instruction::Block(BlockType::Empty));
     func.instruction(&Instruction::Loop(BlockType::Empty));
-    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::LocalGet(5));
     func.instruction(&Instruction::I32Const(0));
     func.instruction(&Instruction::I32LtS);
     func.instruction(&Instruction::BrIf(1));
-    func.instruction(&Instruction::LocalGet(1));
-    func.instruction(&Instruction::LocalGet(4));
+    // Stop once the element before the hole does not sort after the key.
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalGet(5));
     func.instruction(&Instruction::I32Const(3));
     func.instruction(&Instruction::I32Shl);
     func.instruction(&Instruction::I32Add);
@@ -2507,19 +2518,22 @@ pub(super) fn build_list_sort_function() -> Function {
         align: 3,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalGet(5));
-    func.instruction(&Instruction::I64GtS);
+    func.instruction(&Instruction::LocalGet(6));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::Call(value_cmp_idx));
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::I32GtS);
     func.instruction(&Instruction::I32Eqz);
     func.instruction(&Instruction::BrIf(1));
-    func.instruction(&Instruction::LocalGet(1));
-    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalGet(5));
     func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::I32Add);
     func.instruction(&Instruction::I32Const(3));
     func.instruction(&Instruction::I32Shl);
     func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::LocalGet(1));
-    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalGet(5));
     func.instruction(&Instruction::I32Const(3));
     func.instruction(&Instruction::I32Shl);
     func.instruction(&Instruction::I32Add);
@@ -2533,30 +2547,30 @@ pub(super) fn build_list_sort_function() -> Function {
         align: 3,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::LocalGet(5));
     func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::I32Sub);
-    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalSet(5));
     func.instruction(&Instruction::Br(0));
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::End);
-    func.instruction(&Instruction::LocalGet(1));
-    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalGet(5));
     func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::I32Add);
     func.instruction(&Instruction::I32Const(3));
     func.instruction(&Instruction::I32Shl);
     func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::LocalGet(5));
+    func.instruction(&Instruction::LocalGet(6));
     func.instruction(&Instruction::I64Store(MemArg {
         offset: 8,
         align: 3,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::I32Const(1));
     func.instruction(&Instruction::I32Add);
-    func.instruction(&Instruction::LocalSet(3));
+    func.instruction(&Instruction::LocalSet(4));
     func.instruction(&Instruction::Br(0));
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::End);
@@ -2566,8 +2580,12 @@ pub(super) fn build_list_sort_function() -> Function {
 }
 
 /// Builds `__aipo_list_sort_by(list_ptr: i32, callback: i32) -> i32`.
-pub(super) fn build_list_sort_by_function(callback_type_idx: u32, env_global: u32) -> Function {
-    let mut func = Function::new([(4, ValType::I32), (3, ValType::I64), (2, ValType::I32)]);
+pub(super) fn build_list_sort_by_function(
+    callback_type_idx: u32,
+    env_global: u32,
+    value_cmp_idx: u32,
+) -> Function {
+    let mut func = Function::new([(4, ValType::I32), (3, ValType::I64), (3, ValType::I32)]);
     // local 0: list
     // local 1: callback record
     // local 2: buf
@@ -2579,6 +2597,7 @@ pub(super) fn build_list_sort_by_function(callback_type_idx: u32, env_global: u3
     // local 8: key_j_sort
     // local 9: caller environment
     // local 10: callback table index
+    // local 11: key kind (the callback record's return kind)
     func.instruction(&Instruction::GlobalGet(env_global));
     func.instruction(&Instruction::LocalSet(9));
     func.instruction(&Instruction::LocalGet(1));
@@ -2595,6 +2614,15 @@ pub(super) fn build_list_sort_by_function(callback_type_idx: u32, env_global: u3
         memory_index: 0,
     }));
     func.instruction(&Instruction::LocalSet(10));
+    // The record carries the callback body's return kind, so the key comparison
+    // orders strings and floats correctly without the caller proving it.
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 8,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(11));
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::I32Load(MemArg {
         offset: 0,
@@ -2663,7 +2691,10 @@ pub(super) fn build_list_sort_by_function(callback_type_idx: u32, env_global: u3
     func.instruction(&Instruction::LocalSet(8));
     func.instruction(&Instruction::LocalGet(8));
     func.instruction(&Instruction::LocalGet(7));
-    func.instruction(&Instruction::I64GtS);
+    func.instruction(&Instruction::LocalGet(11));
+    func.instruction(&Instruction::Call(value_cmp_idx));
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::I32GtS);
     func.instruction(&Instruction::I32Eqz);
     func.instruction(&Instruction::BrIf(1));
     func.instruction(&Instruction::LocalGet(2));
@@ -3133,7 +3164,7 @@ pub(super) fn build_str_find_function() -> Function {
     func.instruction(&Instruction::End);
     func.instruction(&Instruction::End);
 
-    func.instruction(&Instruction::I64Const(0));
+    func.instruction(&Instruction::I64Const(NONE_I64));
     func.instruction(&Instruction::End);
     func
 }
@@ -3823,20 +3854,12 @@ pub(super) fn build_str_split_function(
     func.instruction(&Instruction::Call(list_new_idx));
     func.instruction(&Instruction::LocalSet(6));
 
-    // An empty separator has no meaningful split, so the whole text is one piece.
+    // Canon faults on an empty separator; answering a one-piece list here would
+    // have been a silent divergence.
     func.instruction(&Instruction::LocalGet(3));
     func.instruction(&Instruction::I32Eqz);
     func.instruction(&Instruction::If(BlockType::Empty));
-    func.instruction(&Instruction::LocalGet(6));
-    func.instruction(&Instruction::LocalGet(0));
-    func.instruction(&Instruction::I32Const(0));
-    func.instruction(&Instruction::LocalGet(2));
-    func.instruction(&Instruction::Call(copy_idx));
-    func.instruction(&Instruction::I64ExtendI32U);
-    func.instruction(&Instruction::Call(list_add_idx));
-    func.instruction(&Instruction::Drop);
-    func.instruction(&Instruction::LocalGet(6));
-    func.instruction(&Instruction::Return);
+    emit_trap(&mut func, PANIC_TYPE_MISMATCH);
     func.instruction(&Instruction::End);
 
     func.instruction(&Instruction::I32Const(0));
@@ -4339,6 +4362,312 @@ pub(super) fn build_int_to_str_function(alloc_func_idx: u32) -> Function {
     func.instruction(&Instruction::LocalGet(4));
     func.instruction(&Instruction::End);
     func
+}
+
+/// Builds `__aipo_str_cmp(a: i32, b: i32) -> i32`, answering -1, 0 or 1.
+///
+/// String order in the VM is `str::cmp`, which is byte-wise over the UTF-8
+/// payload, so this compares the shared `[len][bytes]` layout byte by byte.
+pub(super) fn build_string_cmp_function() -> Function {
+    // params: 0=a, 1=b
+    // locals: 2=len_a, 3=len_b, 4=min, 5=i, 6=ca, 7=cb
+    let mut func = Function::new([(6, ValType::I32)]);
+
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Eq);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(2));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(3));
+
+    // min = if len_a < len_b then len_a else len_b
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::I32LtU);
+    func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::Else);
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalSet(4));
+
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::LocalSet(5));
+    func.instruction(&Instruction::Block(BlockType::Empty));
+    func.instruction(&Instruction::Loop(BlockType::Empty));
+    func.instruction(&Instruction::LocalGet(5));
+    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::I32GeS);
+    func.instruction(&Instruction::BrIf(1));
+
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(5));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Load8U(MemArg {
+        offset: 4,
+        align: 0,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(6));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::LocalGet(5));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Load8U(MemArg {
+        offset: 4,
+        align: 0,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(7));
+
+    func.instruction(&Instruction::LocalGet(6));
+    func.instruction(&Instruction::LocalGet(7));
+    func.instruction(&Instruction::I32LtU);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::I32Const(-1));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalGet(6));
+    func.instruction(&Instruction::LocalGet(7));
+    func.instruction(&Instruction::I32GtU);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+
+    func.instruction(&Instruction::LocalGet(5));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::LocalSet(5));
+    func.instruction(&Instruction::Br(0));
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::End);
+
+    // Equal up to the shorter payload: the shorter one orders first.
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::I32LtU);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::I32Const(-1));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::I32GtU);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::End);
+    func
+}
+
+/// Builds `__aipo_value_eq(a: i64, b: i64, a_kind: i32, b_kind: i32) -> i32`.
+///
+/// The kinds are the compiler's `kind_tag` codes (0 Int, 1 Bool, 2 Float,
+/// 3 String, …). Two strings compare by bytes; a float on either side promotes
+/// both sides numerically, as `1 == 1.0` does; anything else compares raw.
+pub(super) fn build_value_eq_function(str_cmp_idx: u32) -> Function {
+    // params: 0=a, 1=b, 2=a_kind, 3=b_kind
+    // locals: 4=fa (f64), 5=fb (f64)
+    let mut func = Function::new([(2, ValType::F64)]);
+
+    // String and String: compare the payloads.
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Const(3));
+    func.instruction(&Instruction::I32Eq);
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::I32Const(3));
+    func.instruction(&Instruction::I32Eq);
+    func.instruction(&Instruction::I32And);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::I32WrapI64);
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32WrapI64);
+    func.instruction(&Instruction::Call(str_cmp_idx));
+    func.instruction(&Instruction::I32Eqz);
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+
+    // A float on either side compares numerically.
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Const(2));
+    func.instruction(&Instruction::I32Eq);
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::I32Const(2));
+    func.instruction(&Instruction::I32Eq);
+    func.instruction(&Instruction::I32Or);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Const(2));
+    func.instruction(&Instruction::I32Eq);
+    func.instruction(&Instruction::If(BlockType::Result(ValType::F64)));
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::F64ReinterpretI64);
+    func.instruction(&Instruction::Else);
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::F64ConvertI64S);
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::I32Const(2));
+    func.instruction(&Instruction::I32Eq);
+    func.instruction(&Instruction::If(BlockType::Result(ValType::F64)));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::F64ReinterpretI64);
+    func.instruction(&Instruction::Else);
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::F64ConvertI64S);
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalSet(5));
+    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::LocalGet(5));
+    func.instruction(&Instruction::F64Eq);
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I64Eq);
+    func.instruction(&Instruction::End);
+    func
+}
+
+/// Builds `__aipo_value_cmp(a: i64, b: i64, kind: i32) -> i32`, answering -1, 0
+/// or 1 for two values of the same kind.
+///
+/// A kind with no ordering (List, Dict, Struct) traps as a type mismatch, which
+/// is the fault the VM raises for keys `compare_keys` cannot order. A NaN
+/// operand traps the same way, since the VM's `partial_cmp` yields no ordering.
+pub(super) fn build_value_cmp_function(str_cmp_idx: u32) -> Function {
+    // params: 0=a, 1=b, 2=kind
+    // locals: 3=fa (f64), 4=fb (f64)
+    let mut func = Function::new([(2, ValType::F64)]);
+
+    // String: byte-wise compare.
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Const(3));
+    func.instruction(&Instruction::I32Eq);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::I32WrapI64);
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32WrapI64);
+    func.instruction(&Instruction::Call(str_cmp_idx));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+
+    // Float: numerical compare, trapping on NaN.
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Const(2));
+    func.instruction(&Instruction::I32Eq);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::F64ReinterpretI64);
+    func.instruction(&Instruction::LocalSet(3));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::F64ReinterpretI64);
+    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::F64Ne);
+    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::F64Ne);
+    func.instruction(&Instruction::I32Or);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    emit_trap(&mut func, PANIC_TYPE_MISMATCH);
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::F64Lt);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::I32Const(-1));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::F64Gt);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+
+    // Only Int and Bool order as raw i64s; the collection kinds have no order.
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Const(4));
+    func.instruction(&Instruction::I32GeS);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    emit_trap(&mut func, PANIC_TYPE_MISMATCH);
+    func.instruction(&Instruction::End);
+
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I64LtS);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::I32Const(-1));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I64GtS);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::Return);
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::End);
+    func
+}
+
+/// Pushes the equality of list element `i` with a searched value, as an `i32`.
+///
+/// `elem_kind` and `value_kind` are `kind_tag` codes the compiler resolved, so
+/// strings compare by payload and numbers by value rather than by handle or bit
+/// pattern.
+fn emit_elem_eq(
+    func: &mut Function,
+    buf_local: u32,
+    i_local: u32,
+    value_local: u32,
+    elem_kind_local: u32,
+    value_kind_local: u32,
+    value_eq_idx: u32,
+) {
+    func.instruction(&Instruction::LocalGet(buf_local));
+    func.instruction(&Instruction::LocalGet(i_local));
+    func.instruction(&Instruction::I32Const(3));
+    func.instruction(&Instruction::I32Shl);
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I64Load(MemArg {
+        offset: 8,
+        align: 3,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalGet(value_local));
+    func.instruction(&Instruction::LocalGet(elem_kind_local));
+    func.instruction(&Instruction::LocalGet(value_kind_local));
+    func.instruction(&Instruction::Call(value_eq_idx));
 }
 
 /// Builds `__aipo_bool_to_str(val: i32) -> i32`.
