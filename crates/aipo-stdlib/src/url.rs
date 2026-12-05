@@ -3,7 +3,6 @@
 //! Provides WHATWG-compliant URL parsing and normalization:
 //! - `url.parse(text)`: parses a URL string into an ordered Dict of URL components,
 //!   or returns a recoverable `Failure` on invalid URL.
-//! - `url.format(dict)`: serializes URL components back to a URL string.
 
 use aipo_vm::{DictMap, FailureValue, Value, VmFault};
 use std::cell::RefCell;

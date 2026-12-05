@@ -52,7 +52,7 @@ aipo run src/main.aipo --engine=reg
 aipo plan src/main.aipo
 ```
 
-`aipo plan` compila sem executar e escreve JSON com `engine` e `reason`. O plano tenta o Reg nativo quando o emitter e o verifier aceitam o IR; usa a VM canônica quando o emissor rejeita a construção ou quando o programa depende de métodos de ordem superior ou handlers de falha, que ainda não têm paridade nativa. A ausência de uma capacidade Reg gera uma razão explícita; nenhuma instrução é descartada para simular suporte. Em 2026-10-27, 20/36 programas de conformance selecionaram Reg nativamente e todos os 36 produziram a saída esperada com `--engine=reg`.
+`aipo plan` compila sem executar e escreve JSON com `engine` e `reason`. O plano tenta o Reg nativo quando o emitter e o verifier aceitam o IR; usa a VM canônica quando o emissor rejeita a construção ou quando o programa depende de métodos de ordem superior ou handlers de falha, que ainda não têm paridade nativa. A ausência de uma capacidade Reg gera uma razão explícita; nenhuma instrução é descartada para simular suporte. Em 2026-12-04, 36/36 programas de conformance selecionaram Reg nativamente (`{"engine":"reg","reason":null}`) e todos os 36 produziram a saída esperada com `--engine=reg`.
 
 `analyze_to_reg_module` continua sendo a API estrita: retorna erro quando falta suporte nativo. `analyze_to_execution_plan` retorna a alternativa explicitamente tipada. Hosts como `--host=headless-test` usam o contexto canônico mesmo no perfil Reg, porque seus callbacks dependem desse contexto.
 
