@@ -2010,6 +2010,20 @@ fn build_bundle(
                         diagnostics.extend(sema_diagnostics);
                         if !diagnostics.iter().any(|d| d.severity == Severity::Error) {
                             let ir = aipo_ir::lower_to_ir(&resolved.program);
+                            if let Some((global, span)) = aipo_js::unprovided_global(&ir) {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        DiagnosticCode::AIPO_COMPILE_JS_UNSUPPORTED,
+                                        format!(
+                                            "the JavaScript target does not provide the `{global}` module"
+                                        ),
+                                    )
+                                    .with_primary_span(&source, span)
+                                    .with_note("use --engine=vm for host capabilities"),
+                                );
+                                emit_diagnostics(format, &source, &diagnostics, out, err);
+                                return EXIT_LANGUAGE_FAILURE;
+                            }
                             let file_name = path
                                 .file_name()
                                 .and_then(|n| n.to_str())

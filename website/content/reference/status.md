@@ -13,7 +13,7 @@ O Aipo possui implementações reais para diferentes destinos. **Não existe uma
 | --- | --- | --- |
 | **VM de pilha** | `aipo-vm`: valor, chamadas e execução | 36/36 programas de conformance e 30/30 diagnósticos |
 | **Perfil Reg** | Verifier e escolha explícita entre Reg nativo e VM canônica | 36/36 nativos, sem fallback no corpus; 23/23 exemplos com saída igual à VM |
-| **JavaScript** | `aipo-js`: emissão ESM e runtime shim | 36/36 programas e 23 exemplos com saída igual à VM |
+| **JavaScript** | `aipo-js`: emissão ESM e runtime shim | 36/36 programas e 23 exemplos com saída igual à VM; `env`/`fs`/`sh` recusados na compilação |
 | **WebAssembly** | `aipo-wasm`: HIR, emissor e runner | 36/36 programas de conformance e 23/23 exemplos com `.stdout`; inclui closures com captura compartilhada, normalização NFC, case folding e trim Unicode, módulo `string` completo, `Dict` posicional, `time`, `await`/`task.spawn`/`task.all`/`race`/`timeout`/grupos e contratos `T?`; falhas nomeadas por código (índice, cancelamento, chave, invariante, memória, tipo, ciclo de `await` e falha não tratada) |
 | **C ABI** | `aipo-c-abi`, begin/pump/abort, linker e harness Rust/C | Suíte Rust, harness C nativo e sincronização header↔exports verdes; consumidor externo por plataforma continua pendente |
 

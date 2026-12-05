@@ -102,6 +102,12 @@ impl DiagnosticCode {
             (Locale::PtBr, Self::AIPO_COMPILE_WASM_UNSUPPORTED) => {
                 "construção não suportada pelo backend WebAssembly atual"
             }
+            (Locale::En, Self::AIPO_COMPILE_JS_UNSUPPORTED) => {
+                "host module is not provided by the JavaScript target"
+            }
+            (Locale::PtBr, Self::AIPO_COMPILE_JS_UNSUPPORTED) => {
+                "módulo de host não é fornecido pelo alvo JavaScript"
+            }
             // Source
             (Locale::En, Self::AIPO_SRC_INVALID_UTF8) => "invalid UTF-8 sequence in source file",
             (Locale::PtBr, Self::AIPO_SRC_INVALID_UTF8) => {

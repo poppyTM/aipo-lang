@@ -17,7 +17,7 @@
 | --- | ---: | ---: | ---: | --- |
 | Stack VM | 36/36 | 0 | 36/36 | Referência de semântica |
 | RegVM | 36/36 | 0 | 36/36 | Closures e `fn` aninhado com captura compartilham uma célula por local capturado; `async`/`await`, combinadores e grupos rodam nativos |
-| JavaScript | 36/36 | 0 | 36/36 | Bundle ESM; requer Node com ESM |
+| JavaScript | 36/36 | 0 | 36/36 | Bundle ESM; requer Node com ESM. Módulos de host (`env`, `fs`, `sh`) são recusados na compilação com `AIPO_COMPILE_JS_UNSUPPORTED` |
 | WebAssembly | 36/36 | — | 36/36 | Cobre o corpus inteiro: closures com captura compartilhada (ABI uniforme `(i64..) -> i64`), módulo `string` completo (NFC, case folding, trim Unicode), `Dict` posicional, `time`, `await`/`task.spawn`/`task.all`/`race`/`timeout`/groups e contratos `T?`. Recusas que restarem continuam declaradas com `AIPO_COMPILE_WASM_UNSUPPORTED` e a receita `use --engine=vm` |
 
 ## Exemplos executáveis

@@ -141,6 +141,43 @@ fn test_build_rejects_diagnostic_fixtures_with_committed_codes() {
 }
 
 #[test]
+fn test_build_refuses_unprovided_host_modules() {
+    let dir = temp_dir("js-unprovided-host");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let entry = dir.join("main.aipo");
+    let cases = [
+        ("env", "io.println(String(env.has(\"PATH\")))\n"),
+        ("fs", "io.println(String(fs.roots.len))\n"),
+        ("sh", "io.println(sh.pwd())\n"),
+    ];
+    for (module, source) in cases {
+        std::fs::write(&entry, source).expect("write entry");
+        let out_dir = dir.join("out");
+        let (code, _, stderr) = run_build(&entry, &out_dir);
+        assert_eq!(code, EXIT_LANGUAGE_FAILURE, "{module}: {stderr}");
+        assert!(
+            stderr.contains("AIPO_COMPILE_JS_UNSUPPORTED"),
+            "{module} is a declared refusal:\n{stderr}"
+        );
+        assert!(stderr.contains(module), "{module} is named:\n{stderr}");
+        assert!(
+            !out_dir.join("app.js").exists(),
+            "{module} emits no bundle on refusal"
+        );
+    }
+
+    // A local that shadows the module name is not a module reference.
+    std::fs::write(
+        &entry,
+        "fn show(env) {\n    return env\n}\nio.println(String(show(1)))\n",
+    )
+    .expect("write shadowing entry");
+    let out_dir = dir.join("shadowed");
+    let (code, _, stderr) = run_build(&entry, &out_dir);
+    assert_eq!(code, EXIT_SUCCESS, "shadowed name still builds: {stderr}");
+}
+
+#[test]
 fn test_build_bundles_module_entry_and_rejects_bad_modules() {
     let modules = conformance_dir().join("modules");
     let basic = modules.join("basic").join("entry.aipo");

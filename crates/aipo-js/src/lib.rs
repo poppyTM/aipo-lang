@@ -20,8 +20,39 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use aipo_ir::{CoreConstant, CoreFunction, CoreInst, CoreModule};
+use aipo_ir::{CoreConstant, CoreFunction, CoreInst, CoreModule, SourceSpan};
 use serde_json::json;
+
+/// Host modules the JavaScript target intentionally does not provide.
+///
+/// The VM resolves these through host capabilities; a Web target has no
+/// filesystem, process environment or shell. Naming them here keeps the failure
+/// a declared target limit instead of a runtime `undefined global`.
+pub const UNPROVIDED_GLOBALS: [&str; 3] = ["env", "fs", "sh"];
+
+/// Returns the first unprovided host module `module` loads, with its span.
+///
+/// A name that the function declares itself (parameter, local or captured
+/// upvalue) shadows the module, so it is not reported.
+#[must_use]
+pub fn unprovided_global(module: &CoreModule) -> Option<(&'static str, SourceSpan)> {
+    std::iter::once(&module.top_level)
+        .chain(module.functions.iter())
+        .find_map(|function| {
+            function.instructions.iter().find_map(|instruction| {
+                let CoreInst::Load(name, span) = instruction else {
+                    return None;
+                };
+                let provided = UNPROVIDED_GLOBALS
+                    .iter()
+                    .find(|module| module.as_bytes() == name.as_bytes())?;
+                let shadowed = function.params.contains(name)
+                    || function.locals.contains(name)
+                    || function.upvalues.contains(name);
+                (!shadowed).then_some((*provided, *span))
+            })
+        })
+}
 
 /// Version of the emitted runtime shim.
 ///
