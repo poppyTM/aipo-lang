@@ -256,6 +256,33 @@ mod tests {
     }
 
     #[test]
+    fn test_fstring_format_specifier_is_refused() {
+        let src = Source::new(
+            SourceId::next(),
+            "fstring.aipo",
+            r#"let s = f"{price:.2f}""#,
+        );
+        let (_, diags) = parse(&src);
+        assert_eq!(diags.len(), 1, "diags: {:?}", diags);
+        assert!(
+            diags[0].message.contains("format specifiers"),
+            "message: {}",
+            diags[0].message
+        );
+    }
+
+    #[test]
+    fn test_fstring_plain_interpolation_still_parses() {
+        let src = Source::new(
+            SourceId::next(),
+            "fstring.aipo",
+            r#"let s = f"total: {n}!""#,
+        );
+        let (_, diags) = parse(&src);
+        assert!(diags.is_empty(), "diags: {:?}", diags);
+    }
+
+    #[test]
     fn test_parse_destructuring() {
         let src = Source::new(
             SourceId::next(),

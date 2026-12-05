@@ -371,7 +371,36 @@ impl<'a> Parser<'a> {
                 )
                 .with_primary_span(self.source, SourceSpan::new(start, end)),
             );
+            return None;
         }
+
+        // A placeholder holds exactly one expression, but the sub-parser used to
+        // stop at the first complete one and drop the rest: `f"{price:.2f}"`
+        // printed the raw value and ignored the specifier. Refuse it instead.
+        let mut cursor = sub.cursor;
+        while matches!(
+            sub.tokens.get(cursor).map(|token| &token.kind),
+            Some(TokenKind::Newline)
+        ) {
+            cursor += 1;
+        }
+        if let Some(token) = sub.tokens.get(cursor)
+            && !matches!(token.kind, TokenKind::Eof)
+        {
+            let message = if matches!(token.kind, TokenKind::Colon) {
+                "format specifiers inside `f\"...\"` are not implemented; format the value before interpolating it"
+            } else {
+                "format string placeholder must contain a single expression"
+            };
+            self.diagnostics.push(
+                Diagnostic::error(DiagnosticCode::AIPO_PARSE_UNEXPECTED_TOKEN, message)
+                    .with_primary_span(
+                        self.source,
+                        SourceSpan::new(start + token.span.start, start + token.span.end),
+                    ),
+            );
+        }
+
         expression
     }
 

@@ -297,7 +297,8 @@ The subset keeps two written promises, and both are checked while the program ru
 ## Deferred surface
 
 Outside this slice (tracked in the canon backlog): `format` positional placeholders and format
-specifiers (`{price:.2f}`), `Bytes` packing APIs (`read_i32`/`write_i32`/…,
+specifiers (`{price:.2f}`) — the parser now **refuses** a specifier with
+`AIPO_PARSE_UNEXPECTED_TOKEN` instead of silently dropping it —, `Bytes` packing APIs (`read_i32`/`write_i32`/…,
 `String.encode()`/`Bytes.decode()`), `casefold`, `graphemes`, `words`, `lines`, explicit advanced
 Unicode normalization, `Set`, lazy `Sequence`, regex/json/http and the remaining capability-aware
 modules. Wave 1 non-delivery that Wave 2 slice W2-1 has since closed (see

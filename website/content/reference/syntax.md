@@ -31,6 +31,8 @@ Esta referência distingue **o código mantido nos exemplos do repositório** da
 
 Os snippets nesta tabela são **formas de referência**, não programas completos independentes. Veja os [exemplos reais](/examples/) para executar cada caso.
 
+Interpolação aceita **uma expressão por placeholder** e não aplica especificadores de formato: `f"{price:.2f}"` é recusado com `AIPO_PARSE_UNEXPECTED_TOKEN` em vez de imprimir o valor sem o formato. Formate o valor antes de interpolar.
+
 ## Operadores e expressões
 
 - Aritmética: `+`, `-`, `*`, `/`, `//` (divisão inteira).
