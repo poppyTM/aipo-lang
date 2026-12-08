@@ -5792,6 +5792,13 @@ fn compile_stmts(
                     )?;
                     coerce_type(func, expr_ty, global_ty);
                     func.instruction(&Instruction::GlobalSet(global_idx));
+                    emit_stmt_failure_check(
+                        func,
+                        control_stack,
+                        async_helpers.fail_globals,
+                        return_type,
+                        stmt,
+                    );
                     continue;
                 }
                 let (local_idx, local_ty, ref local_kind) = locals[name];
@@ -5821,6 +5828,13 @@ fn compile_stmts(
                     )?;
                     coerce_type(func, expr_ty, value_ty);
                     emit_mem_store(func, value_ty, 3);
+                    emit_stmt_failure_check(
+                        func,
+                        control_stack,
+                        async_helpers.fail_globals,
+                        return_type,
+                        stmt,
+                    );
                     continue;
                 }
                 let expr_ty = compile_expr(
@@ -6481,6 +6495,13 @@ fn compile_stmts(
                             // `target_ty` is the cell pointer; the value type came from
                             // the kind.
                             let _ = target_ty;
+                            emit_stmt_failure_check(
+                                func,
+                                control_stack,
+                                async_helpers.fail_globals,
+                                return_type,
+                                stmt,
+                            );
                             continue;
                         }
                         if *op == BinaryOp::Add && matches!(target_kind, LocalKind::String) {
@@ -7381,8 +7402,14 @@ fn compile_stmts(
 
         // Statement-boundary failure propagation. Skipped once the path is
         // already terminated, since `Return`/`Break` leave no code to guard.
-        if !terminated && stmt_may_fail(stmt) {
-            emit_failure_check(func, control_stack, async_helpers.fail_globals, return_type);
+        if !terminated {
+            emit_stmt_failure_check(
+                func,
+                control_stack,
+                async_helpers.fail_globals,
+                return_type,
+                stmt,
+            );
         }
     }
 
@@ -16416,6 +16443,23 @@ fn compile_logical_short_circuit(
 /// the nearest enclosing `attempt` handler, or - when there is none - returns
 /// immediately with a zero-valued dummy of the expected return type. This
 /// mirrors the stack VM's `CheckFailure` opcode together with its handler stack.
+/// Emits the statement-boundary failure guard when the statement can raise.
+///
+/// A branch that stores a value and leaves early (`continue`) must call this
+/// itself: the module-binding and captured-cell paths do, so a failure raised by
+/// the initializer unwinds before the next statement observes a zero placeholder.
+fn emit_stmt_failure_check(
+    func: &mut Function,
+    control_stack: &[ControlFrame],
+    fail_globals: FailureGlobals,
+    return_type: Option<WasmType>,
+    stmt: &HirStmt,
+) {
+    if stmt_may_fail(stmt) {
+        emit_failure_check(func, control_stack, fail_globals, return_type);
+    }
+}
+
 fn emit_failure_check(
     func: &mut Function,
     control_stack: &[ControlFrame],

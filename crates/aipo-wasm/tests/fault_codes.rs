@@ -34,6 +34,20 @@ fn compile_error(source_code: &str) -> String {
         .to_string()
 }
 
+/// Runs a program that is expected to raise, keeping what it printed first.
+fn run_capturing_output(source_code: &str) -> (String, String) {
+    let source = Source::new(SourceId::next(), "test.aipo", source_code);
+    let (ast, diagnostics) = parse(&source);
+    assert!(diagnostics.is_empty(), "parse diagnostics: {diagnostics:?}");
+    let hir = lower(ast);
+    let bytes = compile_hir(&hir).expect("compilation to Wasm succeeds");
+    let mut output = Vec::new();
+    let error = execute_wasm_with_options(&bytes, &mut output, WasmExecutionOptions::default())
+        .expect_err("program must raise")
+        .to_string();
+    (error, String::from_utf8_lossy(&output).into_owned())
+}
+
 #[test]
 fn string_native_rejects_a_statically_wrong_argument() {
     let error = run(r#"io.println(string.len(42))"#).expect_err("must fault");
@@ -305,4 +319,53 @@ fn negative_square_root_is_a_recoverable_failure() {
 
     let source = "io.println(math.sqrt(-1.0) or_else 0.0)";
     assert_eq!(run(source).expect("or_else recovers"), "0.0\n");
+}
+
+#[test]
+fn a_failure_stops_the_program_at_the_statement_that_raised_it() {
+    // The binding is a module global, so it took the early-exit path that used
+    // to skip the statement-boundary guard: the program printed the zero
+    // placeholder and the following line before reporting the failure.
+    let source = r#"
+fn risky(x: Int) -> Int {
+    if x < 0 { fail "neg" }
+    return x
+}
+
+let value = risky(-1)
+io.println(value)
+io.println("after")
+"#;
+    let (error, output) = run_capturing_output(source);
+    assert!(error.contains("uncaught failure: neg"), "{error}");
+    assert_eq!(output, "", "no statement after the failure may run");
+}
+
+#[test]
+fn a_failure_in_a_captured_compound_assignment_stops_the_closure() {
+    let source = r#"
+fn risky() -> Int {
+    fail "boom"
+    return 0
+}
+
+fn counter() {
+    var n = 0
+    return fn () {
+        n += risky()
+        io.println("side effect")
+        return n
+    }
+}
+
+let bump = counter()
+bump()
+io.println("after")
+"#;
+    let (error, output) = run_capturing_output(source);
+    assert!(error.contains("uncaught failure: boom"), "{error}");
+    assert_eq!(
+        output, "",
+        "the closure must not continue after the failure"
+    );
 }

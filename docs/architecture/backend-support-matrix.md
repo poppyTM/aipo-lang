@@ -60,6 +60,9 @@ runtime que compara o sentinela `none`/ponteiro nulo antes da operação — por
 que não passou por `emit_trap` (acesso fora da tabela, por exemplo) continua saindo como trap
 bruto do Wasmtime — o runner só nomeia o que o emissor marcou.
 
+Uma falha pendente é verificada em todo limite de statement, como o `CheckFailure` da VM: o
+programa para no statement que a levantou, sem executar os seguintes.
+
 ## Limites residuais do WebAssembly
 
 Medição de 2026-12-04 sobre os 30 fixtures de `docs/conformance/diagnostics`: os quatro
@@ -92,7 +95,7 @@ Divergências conhecidas fora do corpus, todas declaradas ou restritas:
 | `same(a, b)` | identidade de referência | recusa na compilação: prelude não implementado no Wasm |
 | `xs.len` sem chamada | valor de método; imprime `<fn len>` | lê a contagem; guardar e chamar (`let f = xs.len; f()`) cai em trap — `xs.len()` funciona |
 | `or_else` com operandos de tipos diferentes | aceita; o fallback só roda em falha | recusa na compilação: um único tipo de resultado no slot |
-| mensagem de um trap | texto específico da operação (`expected Int, Float, String, List, or Duration, found none and Int`) | mesmo código `AIPO_RT_*` e mesmo exit; o texto é o genérico `type mismatch` |
+| mensagem de um trap ou de uma falha | texto específico da operação (`expected Int, Float, String, List, or Duration, found none and Int`; `math.clamp bounds are inverted: 3 > 0`) | mesmo código `AIPO_RT_*` e mesmo exit; o trap pode sair como `type mismatch` genérico e a falha do `clamp` sem os valores das bounds |
 
 Um `Int?` no Wasm usa `i64::MIN` como sentinela de `none`, porque `Int` é limitado a
 ±(2^53−1) e `0` é um índice válido: `string.find("abc", "a")` responde `0`, e a ausência
