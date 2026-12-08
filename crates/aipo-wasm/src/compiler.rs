@@ -99,6 +99,110 @@ fn statically_not_numeric(kind: &LocalKind) -> bool {
     }
 }
 
+/// Whether the VM would reject `op` for these two operand kinds.
+///
+/// The answer is only trusted when both kinds are concrete: `Unknown` means the
+/// compiler cannot prove the runtime value, and `Nullable` may still hold
+/// `none`, so both answer `false` and leave the dynamic path in place. `Cell` is
+/// unwrapped because a captured local is read as its inner kind.
+///
+/// A `true` here means the operation faults in the VM for every value of these
+/// kinds, which lets the emitter replace a reinterpretation of the bits (an
+/// address, a boolean, the `none` sentinel) with the canonical fault.
+fn binary_pair_provably_invalid(op: BinaryOp, left: &LocalKind, right: &LocalKind) -> bool {
+    fn strip(kind: &LocalKind) -> &LocalKind {
+        match kind {
+            LocalKind::Cell(_, inner) => strip(inner),
+            // An optional `T` is a `T` or `none`: the operation is rejected for
+            // every value of the pair exactly when it is rejected for `T`, and
+            // `none` itself is caught by the runtime guard.
+            LocalKind::Nullable(inner) => strip(inner),
+            other => other,
+        }
+    }
+    let left = strip(left);
+    let right = strip(right);
+    if matches!(left, LocalKind::Unknown) || matches!(right, LocalKind::Unknown) {
+        return false;
+    }
+    let numeric = |kind: &LocalKind| matches!(kind, LocalKind::Int | LocalKind::Float);
+    let int = |kind: &LocalKind| matches!(kind, LocalKind::Int);
+    let valid = match op {
+        BinaryOp::Add => {
+            (numeric(left) && numeric(right))
+                || (matches!(left, LocalKind::String) && matches!(right, LocalKind::String))
+                || (matches!(left, LocalKind::List(_)) && matches!(right, LocalKind::List(_)))
+        }
+        BinaryOp::Div => numeric(left) && numeric(right),
+        BinaryOp::IntDiv | BinaryOp::Mod => int(left) && int(right),
+        BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => {
+            (numeric(left) && numeric(right))
+                || (matches!(left, LocalKind::String) && matches!(right, LocalKind::String))
+        }
+        _ => true,
+    };
+    !valid
+}
+
+/// Traps when an operand the compiler proved optional holds `none`.
+///
+/// The VM faults on `none + 1` and on `"a" + none`; the Wasm representation
+/// keeps `none` as the `Int` sentinel or a null pointer, which the operator
+/// would otherwise consume as a number or a string. Call it with the operand on
+/// top of the stack; a value that is not `none` is left in place.
+fn emit_none_guard(
+    func: &mut Function,
+    kind: &LocalKind,
+    ty: WasmType,
+    locals: &HashMap<String, (u32, WasmType, LocalKind)>,
+    call_depth: usize,
+) {
+    fn nullable_inner(kind: &LocalKind) -> Option<&LocalKind> {
+        match kind {
+            LocalKind::Nullable(inner) => Some(inner),
+            LocalKind::Cell(_, inner) => nullable_inner(inner),
+            _ => None,
+        }
+    }
+    let Some(inner) = nullable_inner(kind) else {
+        return;
+    };
+    match (inner, ty) {
+        (LocalKind::Int, WasmType::I64) => {
+            let slot = locals[&format!("__i64_temp_{}", call_depth.min(7))].0;
+            func.instruction(&Instruction::LocalSet(slot));
+            func.instruction(&Instruction::LocalGet(slot));
+            func.instruction(&Instruction::I64Const(crate::runtime::NONE_I64));
+            func.instruction(&Instruction::I64Eq);
+            func.instruction(&Instruction::If(BlockType::Empty));
+            crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::LocalGet(slot));
+        }
+        (
+            LocalKind::String
+            | LocalKind::List(_)
+            | LocalKind::Dict(..)
+            | LocalKind::Bytes
+            | LocalKind::Struct(_)
+            | LocalKind::Fn(_)
+            | LocalKind::Task
+            | LocalKind::Range,
+            WasmType::I32,
+        ) => {
+            let slot = locals[&format!("__i32_temp_{}", call_depth.min(7))].0;
+            func.instruction(&Instruction::LocalSet(slot));
+            func.instruction(&Instruction::LocalGet(slot));
+            func.instruction(&Instruction::I32Eqz);
+            func.instruction(&Instruction::If(BlockType::Empty));
+            crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::LocalGet(slot));
+        }
+        _ => {}
+    }
+}
+
 /// Function symbols and module bindings relevant to static semantic proofs.
 pub(super) struct FunctionTable {
     pub(super) symbols: HashMap<String, (u32, u32, WasmFnType)>,
@@ -1762,6 +1866,7 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         "\"",
         "..",
         "math.clamp bounds are inverted",
+        SQRT_NEGATIVE_MESSAGE,
         BYTE_RANGE_MESSAGE,
         INVARIANT_PREFIX,
         INVARIANT_SUFFIX,
@@ -3023,6 +3128,18 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
             .iter()
             .enumerate()
             .map(|(index, param)| {
+                // A declared pointer type is authoritative: a `none` argument
+                // would otherwise widen the parameter to `i64`, and the callee
+                // would print a `String` argument as the pointer's number.
+                let declared_pointer = param.type_annotation.as_ref().is_some_and(|ty| {
+                    matches!(
+                        ty.name.as_str(),
+                        "String" | "List" | "Dict" | "Bytes" | "Range" | "Task"
+                    )
+                });
+                if declared_pointer {
+                    return param_wasm_type(param);
+                }
                 param_hints
                     .get(&func.name)
                     .and_then(|row| row.get(index).copied())
@@ -8716,35 +8833,6 @@ fn compress_locals(types: &[WasmType]) -> Vec<(u32, ValType)> {
     compressed
 }
 
-fn is_string_or_format_expr(
-    expr: &HirExpr,
-    locals: &HashMap<String, (u32, WasmType, LocalKind)>,
-) -> bool {
-    match expr {
-        HirExpr::Literal(Literal::String(..), _) => true,
-        HirExpr::Call(callee, args, _) => {
-            if let HirExpr::Identifier(name, _) = &**callee
-                && name == "String"
-                && args.len() == 1
-            {
-                return true;
-            }
-            false
-        }
-        HirExpr::Binary(BinaryOp::Add, left, right, _) => {
-            is_string_or_format_expr(left, locals) || is_string_or_format_expr(right, locals)
-        }
-        HirExpr::Identifier(name, _) => {
-            if let Some((_, _, kind)) = locals.get(name) {
-                matches!(kind, LocalKind::String)
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 /// Whether a call's callee is a value whose signature this frame cannot see.
 ///
@@ -8895,45 +8983,6 @@ fn compile_print_arg(
     io: HostIoHelpers,
 ) -> Result<(), WasmCompileError> {
     match expr {
-        HirExpr::Binary(BinaryOp::Add, left, right, _)
-            if is_string_or_format_expr(left, locals)
-                || is_string_or_format_expr(right, locals) =>
-        {
-            compile_print_arg(
-                left,
-                func,
-                locals,
-                functions,
-                control_stack,
-                structs,
-                static_strings,
-                table_indices,
-                anon_map,
-                indirect_sigs,
-                alloc_func_idx,
-                async_helpers,
-                struct_depth,
-                call_depth,
-                io,
-            )?;
-            compile_print_arg(
-                right,
-                func,
-                locals,
-                functions,
-                control_stack,
-                structs,
-                static_strings,
-                table_indices,
-                anon_map,
-                indirect_sigs,
-                alloc_func_idx,
-                async_helpers,
-                struct_depth,
-                call_depth,
-                io,
-            )
-        }
         HirExpr::Call(callee, args, _)
             if matches!(&**callee, HirExpr::Identifier(name, _) if name == "String")
                 && args.len() == 1 =>
@@ -9873,6 +9922,12 @@ fn compile_expr(
 
             match op {
                 BinaryOp::Div => {
+                    let l_kind = infer_expr_kind(left, locals, functions, table_indices, anon_map);
+                    let r_kind = infer_expr_kind(right, locals, functions, table_indices, anon_map);
+                    if binary_pair_provably_invalid(BinaryOp::Div, &l_kind, &r_kind) {
+                        crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                        return Ok(WasmType::F64);
+                    }
                     let l_ty = compile_expr(
                         left,
                         func,
@@ -9889,6 +9944,7 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
+                    emit_none_guard(func, &l_kind, l_ty, locals, call_depth);
                     coerce_type(func, l_ty, WasmType::F64);
                     let r_ty = compile_expr(
                         right,
@@ -9906,11 +9962,29 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
+                    emit_none_guard(func, &r_kind, r_ty, locals, call_depth);
                     coerce_type(func, r_ty, WasmType::F64);
+                    // Canon faults on a zero divisor; IEEE division would answer
+                    // `inf` or `NaN` instead.
+                    let divisor = locals[&format!("__f64_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::LocalSet(divisor));
+                    func.instruction(&Instruction::LocalGet(divisor));
+                    func.instruction(&Instruction::F64Const(0.0.into()));
+                    func.instruction(&Instruction::F64Eq);
+                    func.instruction(&Instruction::If(BlockType::Empty));
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_DIV_ZERO);
+                    func.instruction(&Instruction::End);
+                    func.instruction(&Instruction::LocalGet(divisor));
                     func.instruction(&Instruction::F64Div);
                     Ok(WasmType::F64)
                 }
                 BinaryOp::IntDiv => {
+                    let l_kind = infer_expr_kind(left, locals, functions, table_indices, anon_map);
+                    let r_kind = infer_expr_kind(right, locals, functions, table_indices, anon_map);
+                    if binary_pair_provably_invalid(BinaryOp::IntDiv, &l_kind, &r_kind) {
+                        crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                        return Ok(WasmType::I64);
+                    }
                     let l_ty = compile_expr(
                         left,
                         func,
@@ -9927,6 +10001,7 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
+                    emit_none_guard(func, &l_kind, l_ty, locals, call_depth);
                     coerce_type(func, l_ty, WasmType::I64);
                     let r_ty = compile_expr(
                         right,
@@ -9944,11 +10019,28 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
+                    emit_none_guard(func, &r_kind, r_ty, locals, call_depth);
                     coerce_type(func, r_ty, WasmType::I64);
+                    // Same zero divisor the VM faults on, with the canonical text
+                    // instead of Wasmtime's bare `integer divide by zero`.
+                    let divisor = locals[&format!("__i64_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::LocalSet(divisor));
+                    func.instruction(&Instruction::LocalGet(divisor));
+                    func.instruction(&Instruction::I64Eqz);
+                    func.instruction(&Instruction::If(BlockType::Empty));
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_DIV_ZERO);
+                    func.instruction(&Instruction::End);
+                    func.instruction(&Instruction::LocalGet(divisor));
                     func.instruction(&Instruction::I64DivS);
                     Ok(WasmType::I64)
                 }
                 BinaryOp::Mod => {
+                    let l_kind = infer_expr_kind(left, locals, functions, table_indices, anon_map);
+                    let r_kind = infer_expr_kind(right, locals, functions, table_indices, anon_map);
+                    if binary_pair_provably_invalid(BinaryOp::Mod, &l_kind, &r_kind) {
+                        crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                        return Ok(WasmType::I64);
+                    }
                     // Canon's `%` takes two Ints; a Float operand is a type fault.
                     for operand in [left, right] {
                         if matches!(
@@ -9980,6 +10072,7 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
+                    emit_none_guard(func, &l_kind, l_ty, locals, call_depth);
                     coerce_type(func, l_ty, WasmType::I64);
                     let r_ty = compile_expr(
                         right,
@@ -9997,13 +10090,29 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
+                    emit_none_guard(func, &r_kind, r_ty, locals, call_depth);
                     coerce_type(func, r_ty, WasmType::I64);
+                    let divisor = locals[&format!("__i64_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::LocalSet(divisor));
+                    func.instruction(&Instruction::LocalGet(divisor));
+                    func.instruction(&Instruction::I64Eqz);
+                    func.instruction(&Instruction::If(BlockType::Empty));
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_DIV_ZERO);
+                    func.instruction(&Instruction::End);
+                    func.instruction(&Instruction::LocalGet(divisor));
                     func.instruction(&Instruction::I64RemS);
                     Ok(WasmType::I64)
                 }
                 BinaryOp::Add => {
                     let l_kind = infer_expr_kind(left, locals, functions, table_indices, anon_map);
                     let r_kind = infer_expr_kind(right, locals, functions, table_indices, anon_map);
+                    // The coercing branches below exist for an unresolved read; when
+                    // both kinds are concrete the VM's rule is exact, and adding two
+                    // pointers or widening a boolean was a silent wrong answer.
+                    if binary_pair_provably_invalid(BinaryOp::Add, &l_kind, &r_kind) {
+                        crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                        return Ok(WasmType::I64);
+                    }
                     // `+` on two lists concatenates. Adding the two handles instead
                     // produced a number that was not a list at all. One side may still be
                     // an unresolved read (`r["items"]`); the other side's literal says
@@ -10036,6 +10145,7 @@ fn compile_expr(
                             struct_depth,
                             call_depth,
                         )?;
+                        emit_none_guard(func, &l_kind, l_ty, locals, call_depth);
                         coerce_type(func, l_ty, WasmType::I32);
                         let r_ty = compile_expr(
                             right,
@@ -10053,6 +10163,7 @@ fn compile_expr(
                             struct_depth,
                             call_depth,
                         )?;
+                        emit_none_guard(func, &r_kind, r_ty, locals, call_depth);
                         coerce_type(func, r_ty, WasmType::I32);
                         func.instruction(&Instruction::Call(concat_idx));
                         return Ok(WasmType::I32);
@@ -10078,6 +10189,7 @@ fn compile_expr(
                             struct_depth,
                             call_depth,
                         )?;
+                        emit_none_guard(func, &l_kind, l_ty, locals, call_depth);
                         match l_kind {
                             LocalKind::String => {
                                 coerce_type(func, l_ty, WasmType::I32);
@@ -10115,6 +10227,7 @@ fn compile_expr(
                             struct_depth,
                             call_depth,
                         )?;
+                        emit_none_guard(func, &r_kind, r_ty, locals, call_depth);
                         match r_kind {
                             LocalKind::String => {
                                 coerce_type(func, r_ty, WasmType::I32);
@@ -10161,6 +10274,7 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
+                    emit_none_guard(func, &l_kind, l_ty, locals, call_depth);
                     coerce_type(func, l_ty, target_ty);
                     let r_ty = compile_expr(
                         right,
@@ -10178,6 +10292,7 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
+                    emit_none_guard(func, &r_kind, r_ty, locals, call_depth);
                     coerce_type(func, r_ty, target_ty);
 
                     if target_ty == WasmType::F64 {
@@ -10268,6 +10383,19 @@ fn compile_expr(
                 | BinaryOp::GreaterEqual => {
                     let l_kind = infer_expr_kind(left, locals, functions, table_indices, anon_map);
                     let r_kind = infer_expr_kind(right, locals, functions, table_indices, anon_map);
+                    // Ordering a boolean, `none` or a pointer against a number was a
+                    // silent answer where the VM faults.
+                    if matches!(
+                        op,
+                        BinaryOp::Less
+                            | BinaryOp::LessEqual
+                            | BinaryOp::Greater
+                            | BinaryOp::GreaterEqual
+                    ) && binary_pair_provably_invalid(*op, &l_kind, &r_kind)
+                    {
+                        crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                        return Ok(WasmType::I32);
+                    }
                     if matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) {
                         let none_on_right = matches!(r_kind, LocalKind::None);
                         let none_on_left = matches!(l_kind, LocalKind::None);
@@ -10608,6 +10736,7 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
+                    emit_none_guard(func, &l_kind, l_ty, locals, call_depth);
                     coerce_type(func, l_ty, compare_ty);
                     let r_ty = compile_expr(
                         right,
@@ -10625,6 +10754,7 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
+                    emit_none_guard(func, &r_kind, r_ty, locals, call_depth);
                     coerce_type(func, r_ty, compare_ty);
 
                     match (op, compare_ty) {
@@ -11246,6 +11376,29 @@ fn compile_expr(
                             call_depth,
                         )?;
                         coerce_type(func, at, WasmType::F64);
+                        // Canon answers a recoverable failure for a negative input;
+                        // IEEE `sqrt` would answer `NaN`.
+                        let sqrt_value = locals[&format!("__f64_temp_{}", call_depth.min(7))].0;
+                        func.instruction(&Instruction::LocalSet(sqrt_value));
+                        func.instruction(&Instruction::LocalGet(sqrt_value));
+                        func.instruction(&Instruction::F64Const(0.0.into()));
+                        func.instruction(&Instruction::F64Lt);
+                        func.instruction(&Instruction::If(BlockType::Empty));
+                        func.instruction(&Instruction::I32Const(
+                            static_strings
+                                .get(SQRT_NEGATIVE_MESSAGE)
+                                .copied()
+                                .unwrap_or_default(),
+                        ));
+                        func.instruction(&Instruction::GlobalSet(
+                            async_helpers.fail_globals.message_idx,
+                        ));
+                        func.instruction(&Instruction::I32Const(1));
+                        func.instruction(&Instruction::GlobalSet(
+                            async_helpers.fail_globals.status_idx,
+                        ));
+                        func.instruction(&Instruction::End);
+                        func.instruction(&Instruction::LocalGet(sqrt_value));
                         func.instruction(&Instruction::F64Sqrt);
                     }
                     "clamp" => {
@@ -16484,7 +16637,8 @@ fn expr_may_fail(expr: &HirExpr) -> bool {
             // with inverted bounds, which is checked separately).
             let is_pure_module = matches!(&**callee, HirExpr::Dot(receiver, method, _)
                 if matches!(&**receiver, HirExpr::Identifier(module, _) if module == "math")
-                    && method != "clamp");
+                    && method != "clamp"
+                    && method != "sqrt");
             let is_pure_string = matches!(&**callee, HirExpr::Dot(receiver, method, _)
                 if matches!(&**receiver, HirExpr::Identifier(module, _) if module == "string")
                     && !matches!(method.as_str(), "to_int"));

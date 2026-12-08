@@ -1,7 +1,7 @@
 # Matriz de suporte por backend
 
 **Status:** evidência operacional, não certificação universal.
-**Data da medição:** 2026-12-05.
+**Data da medição:** 2026-12-08.
 **Fonte:** `aipo plan`, `aipo check --wasm`, `aipo run --engine=vm|reg`, `cargo test --workspace` e corpus `docs/conformance/`.
 
 ## Como ler
@@ -45,15 +45,20 @@ ambiente de closure.
 | invariante violada | `AIPO_RT_TYPE_MISMATCH` | código de pânico 4 |
 | memória esgotada | `AIPO_RT_OVERFLOW` | código de pânico 5 |
 | argumento de tipo errado em `string.*`/`math.*` | `AIPO_RT_TYPE_MISMATCH` | código de pânico 6, guard estático no call site |
+| par de operandos provadamente inválido (`"a" + 1`, `"a" < 1`, `[1] + 1`) | `AIPO_RT_TYPE_MISMATCH` | código de pânico 6, guard estático antes de avaliar o par |
+| operando opcional valendo `none` (`none + 1`, `[1].find(2) + 1`, `T?` chamado com `none`) | `AIPO_RT_TYPE_MISMATCH` | código de pânico 6, guard de runtime no sentinela/ponteiro nulo |
 | ciclo de `await` entre tasks | `AIPO_RT_AWAIT_CYCLE` | código de pânico 7, guarda no driver quando a task já está `Running` |
 | falha não tratada ao fim do programa | `AIPO_RT_FAILURE_UNCAUGHT` | `__aipo_failure_status`/`__aipo_failure_msg` lidos depois de `__top_level__` |
-| divisão por zero | `AIPO_RT_DIV_ZERO` | trap nomeado no runner |
+| divisão ou módulo por zero (`/`, `//`, `%`, inclusive `0.0 / 0.0`) | `AIPO_RT_DIV_ZERO` | código de pânico 8, guard sobre o divisor |
+| `math.sqrt` de número negativo | `AIPO_RT_FAILURE_UNCAUGHT` | falha recuperável nos globais 2/3; `or_else` a consome |
 | combustível esgotado | `AIPO_RT_OVERFLOW` | trap nomeado no runner |
 
-O guard do código 6 é estático: o backend não tem tags de tipo em tempo de execução, então só
-recusa o argumento quando o tipo já é conhecido na compilação. Um `unreachable` que não passou
-por `emit_trap` (acesso fora da tabela, por exemplo) continua saindo como trap bruto do
-Wasmtime — o runner só nomeia o que o emissor marcou.
+O guard do código 6 é estático quando o par inteiro é conhecido na compilação. Como o backend
+não tem tags de tipo em tempo de execução, um operando opcional (`T?`) passa por um guard de
+runtime que compara o sentinela `none`/ponteiro nulo antes da operação — por isso
+`[1].find(2) + 1` falha com o mesmo código da VM em vez de somar o sentinela. Um `unreachable`
+que não passou por `emit_trap` (acesso fora da tabela, por exemplo) continua saindo como trap
+bruto do Wasmtime — o runner só nomeia o que o emissor marcou.
 
 ## Limites residuais do WebAssembly
 
@@ -87,7 +92,7 @@ Divergências conhecidas fora do corpus, todas declaradas ou restritas:
 | `same(a, b)` | identidade de referência | recusa na compilação: prelude não implementado no Wasm |
 | `xs.len` sem chamada | valor de método; imprime `<fn len>` | lê a contagem; guardar e chamar (`let f = xs.len; f()`) cai em trap — `xs.len()` funciona |
 | `or_else` com operandos de tipos diferentes | aceita; o fallback só roda em falha | recusa na compilação: um único tipo de resultado no slot |
-| mensagem de um trap | texto específico da operação | código `AIPO_RT_*` igual; o texto pode ser o genérico `type mismatch` |
+| mensagem de um trap | texto específico da operação (`expected Int, Float, String, List, or Duration, found none and Int`) | mesmo código `AIPO_RT_*` e mesmo exit; o texto é o genérico `type mismatch` |
 
 Um `Int?` no Wasm usa `i64::MIN` como sentinela de `none`, porque `Int` é limitado a
 ±(2^53−1) e `0` é um índice válido: `string.find("abc", "a")` responde `0`, e a ausência

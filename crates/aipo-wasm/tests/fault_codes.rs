@@ -237,3 +237,72 @@ fn pending_failure_is_reported_after_the_program_ends() {
     let error = run(r#"io.println(math.clamp(5, 3, 0))"#).expect_err("must fault");
     assert!(error.contains("AIPO_RT_FAILURE_UNCAUGHT"), "{error}");
 }
+
+#[test]
+fn division_by_zero_reports_the_vm_code() {
+    for source in [
+        "io.println(1 / 0)",
+        "io.println(0.0 / 0.0)",
+        "io.println(7 // 0)",
+        "io.println(7 % 0)",
+    ] {
+        let error = run(source).expect_err("must fault");
+        assert!(error.contains("AIPO_RT_DIV_ZERO"), "{source}: {error}");
+    }
+}
+
+#[test]
+fn a_provably_invalid_operand_pair_traps_without_evaluating_it() {
+    for source in [
+        r#"io.println("a" + 1)"#,
+        r#"io.println("a" < 1)"#,
+        r#"io.println([1] + 1)"#,
+    ] {
+        let error = run(source).expect_err("must fault");
+        assert!(error.contains("AIPO_RT_TYPE_MISMATCH"), "{source}: {error}");
+    }
+}
+
+#[test]
+fn an_optional_operand_holding_none_traps() {
+    // The pair is valid for the inner type, so the guard is a runtime check on
+    // the sentinel rather than a static rejection.
+    let error = run("io.println([1].find(2) + 1)").expect_err("must fault");
+    assert!(error.contains("AIPO_RT_TYPE_MISMATCH"), "{error}");
+
+    let error = run("io.println(none + 1)").expect_err("must fault");
+    assert!(error.contains("AIPO_RT_TYPE_MISMATCH"), "{error}");
+
+    let error = run("io.println(none < 1)").expect_err("must fault");
+    assert!(error.contains("AIPO_RT_TYPE_MISMATCH"), "{error}");
+}
+
+#[test]
+fn a_nullable_parameter_keeps_its_pointer_abi() {
+    let source = r#"
+fn shout(s: String?) -> String {
+    return s + "!"
+}
+io.println(shout("a"))
+"#;
+    assert_eq!(run(source).expect("a real string runs"), "a!\n");
+
+    let source = r#"
+fn shout(s: String?) -> String {
+    return s + "!"
+}
+io.println(shout(none))
+"#;
+    let error = run(source).expect_err("none faults");
+    assert!(error.contains("AIPO_RT_TYPE_MISMATCH"), "{error}");
+}
+
+#[test]
+fn negative_square_root_is_a_recoverable_failure() {
+    let error = run("io.println(math.sqrt(-1.0))").expect_err("must fail");
+    assert!(error.contains("AIPO_RT_FAILURE_UNCAUGHT"), "{error}");
+    assert!(error.contains("square root of negative"), "{error}");
+
+    let source = "io.println(math.sqrt(-1.0) or_else 0.0)";
+    assert_eq!(run(source).expect("or_else recovers"), "0.0\n");
+}

@@ -1603,6 +1603,9 @@ fn execute(
             Ok(_) => EXIT_SUCCESS,
             Err(error) => {
                 let _ = writeln!(err, "error: {error}");
+                // The stack VM names the file it was running; the Wasm runner
+                // reports the code and message only, so the note is added here.
+                let _ = writeln!(err, "  = note: while running {}", source.name());
                 EXIT_LANGUAGE_FAILURE
             }
         }

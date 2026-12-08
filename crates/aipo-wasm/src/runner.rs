@@ -176,6 +176,7 @@ fn fault_from_trap(
             5 => Some(("AIPO_RT_OVERFLOW", "memory exhausted")),
             6 => Some(("AIPO_RT_TYPE_MISMATCH", "type mismatch")),
             7 => Some(("AIPO_RT_AWAIT_CYCLE", "await cycle")),
+            8 => Some(("AIPO_RT_DIV_ZERO", "division or modulo by zero")),
             _ => None,
         };
         if let Some((code, message)) = named {

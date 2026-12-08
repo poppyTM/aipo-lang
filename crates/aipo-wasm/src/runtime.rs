@@ -29,6 +29,8 @@ pub(super) const PANIC_MEMORY: i32 = 5;
 pub(super) const PANIC_TYPE_MISMATCH: i32 = 6;
 /// A task was driven while it was already running: two handles await each other.
 pub(super) const PANIC_AWAIT_CYCLE: i32 = 7;
+/// Division or modulo by zero, which the VM reports as a fault rather than inf/NaN.
+pub(super) const PANIC_DIV_ZERO: i32 = 8;
 
 /// Records `code` in the panic global and traps. The host reads it back after the
 /// trap to report the language-level diagnostic.
@@ -2894,6 +2896,10 @@ pub(super) const INT_PARSE_PREFIX: &str = "invalid integer text: \"";
 /// handler sees the same wording the VM produces.
 pub(super) const INVARIANT_PREFIX: &str = "invariant() of ";
 pub(super) const INVARIANT_SUFFIX: &str = " did not hold after mutation";
+
+/// Message `math.sqrt` reports for a negative input, which canon treats as a
+/// recoverable failure rather than a NaN result.
+pub(super) const SQRT_NEGATIVE_MESSAGE: &str = "cannot compute square root of negative number";
 
 /// Message `Byte(value)` reports when the value is outside `0..=255`.
 pub(super) const BYTE_RANGE_MESSAGE: &str = "Byte value is outside the range 0..=255";

@@ -171,7 +171,7 @@ b.write_u8(1, 105)
 b.write_u8(2, 112)
 b.write_u8(3, 111)
 let s = b.decode()
-io.println(s + " Wasm " + 1)
+io.println(s + " Wasm " + String(1))
 "#;
     let source = Source::new(SourceId::next(), "io_test.aipo", code);
     let (ast, diags) = parse(&source);
