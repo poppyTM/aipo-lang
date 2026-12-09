@@ -6,6 +6,7 @@ pub mod compiler;
 pub mod emitter;
 mod encoding;
 pub mod error;
+mod json;
 mod path;
 mod random;
 pub mod runner;

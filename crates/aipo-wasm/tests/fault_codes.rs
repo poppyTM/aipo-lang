@@ -780,3 +780,115 @@ io.println(url.parse("https://[::1]:443/x"))
         assert!(error.contains(wording), "{source}: {error}");
     }
 }
+
+#[test]
+fn json_parse_prints_and_stringifies_like_canon() {
+    let source = r#"
+let v = json.parse("{\"a\": [1, 2.5, true, null, \"x\"], \"b\": 3}")
+io.println(v)
+io.println(json.stringify(v))
+io.println(json.stringify(v, true))
+io.println(json.parse("1e3"))
+io.println(json.parse("[1.0, -0.0]"))
+io.println(v.a)
+io.println(v["b"])
+io.println(v.a[1])
+io.println(len(v))
+io.println(json.stringify({"z": [1, 2]}))
+io.println(json.stringify([1.0, 2.5]))
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "#{a: [1, 2.5, true, none, x], b: 3}\n{\"a\": [1, 2.5, true, null, \"x\"], \"b\": 3}\n{\n  \"a\": [\n    1,\n    2.5,\n    true,\n    null,\n    \"x\"\n  ],\n  \"b\": 3\n}\n1000\n[1, 0]\n[1, 2.5, true, none, x]\n3\n2.5\n2\n{\"z\": [1, 2]}\n[1.0, 2.5]\n"
+    );
+}
+
+#[test]
+fn json_parse_errors_carry_serde_wording() {
+    for (source, wording) in [
+        (
+            "io.println(json.parse(\"not\"))",
+            "expected ident at line 1 column 2",
+        ),
+        (
+            "io.println(json.parse(\"{\"))",
+            "EOF while parsing an object at line 1 column 1",
+        ),
+        (
+            "io.println(json.parse(\"[1,\"))",
+            "EOF while parsing a value at line 1 column 3",
+        ),
+        (
+            "io.println(json.parse(\"{\\\"a\\\":}\"))",
+            "expected value at line 1 column 6",
+        ),
+        (
+            "io.println(json.parse(\"{\\\"a\\\" 1}\"))",
+            "expected `:` at line 1 column 6",
+        ),
+        (
+            "io.println(json.parse(\"[1 2]\"))",
+            "expected `,` or `]` at line 1 column 4",
+        ),
+        (
+            "io.println(json.parse(\"\\\"abc\"))",
+            "EOF while parsing a string at line 1 column 4",
+        ),
+        (
+            "io.println(json.parse(\"01\"))",
+            "invalid number at line 1 column 2",
+        ),
+        (
+            "io.println(json.parse(\"\\\"\\\\q\\\"\"))",
+            "invalid escape at line 1 column 3",
+        ),
+        (
+            "io.println(json.parse(\"{\\\"a\\\":1,\\\"a\\\":2}\"))",
+            "duplicate object key: 'a' at line 1 column 10",
+        ),
+        (
+            "io.println(json.parse(\"[1,]\"))",
+            "trailing comma at line 1 column 4",
+        ),
+        (
+            "io.println(json.parse(\"{\\\"a\\\":1}xyz\"))",
+            "trailing characters at line 1 column 8",
+        ),
+        (
+            "io.println(json.parse(\"1e999\"))",
+            "number out of range at line 1 column 5",
+        ),
+    ] {
+        let error = run(source).expect_err("must fail");
+        assert!(
+            error.contains("AIPO_RT_FAILURE_UNCAUGHT"),
+            "{source}: {error}"
+        );
+        assert!(error.contains(wording), "{source}: {error}");
+    }
+}
+
+#[test]
+fn json_stringify_failures_are_recoverable() {
+    let error = run("io.println(json.stringify(Bytes(2)))").expect_err("must fail");
+    assert!(
+        error.contains("json.stringify error: Bytes is not serializable to JSON"),
+        "{error}"
+    );
+
+    // A cycle through a list-typed element is caught by the active-set
+    // guard; a cycle hidden behind an Int element kind has no runtime tag
+    // to catch (documented limitation).
+    let source = "let xs = [[1]]\nxs.add(xs)\nio.println(json.stringify(xs) or_else \"fallback\")";
+    assert_eq!(run(source).expect("or_else recovers"), "fallback\n");
+}
+
+#[test]
+fn json_accessors_trap_like_canon() {
+    let error = run("let v = json.parse(\"{\\\"a\\\": 1}\")\nio.println(v[\"b\"])")
+        .expect_err("must fault");
+    assert!(error.contains("AIPO_RT_KEY_NOT_FOUND"), "{error}");
+
+    let error = run("let v = json.parse(\"[1, 2]\")\nio.println(v[9])").expect_err("must fault");
+    assert!(error.contains("AIPO_RT_INDEX_OUT_OF_RANGE"), "{error}");
+}

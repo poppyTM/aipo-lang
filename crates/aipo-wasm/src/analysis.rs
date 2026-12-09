@@ -344,6 +344,15 @@ pub(super) fn infer_expr_kind(
                 LocalKind::Struct(name) => Some(name.as_str()),
                 _ => None,
             };
+            // `json.parse` answers a tagged node tree; fields and the
+            // `len` property read through the JSON helpers.
+            if matches!(receiver_kind, LocalKind::Json) {
+                return if field == "len" {
+                    LocalKind::Int
+                } else {
+                    LocalKind::Json
+                };
+            }
             if owner == Some("Rng") && matches!(field.as_str(), "seed" | "step") {
                 return LocalKind::Int;
             }
@@ -477,8 +486,12 @@ pub(super) fn infer_expr_kind(
                     }
                     LocalKind::Bytes => return LocalKind::Bytes,
                     LocalKind::String => return LocalKind::String,
+                    LocalKind::Json => return LocalKind::Json,
                     _ => {}
                 }
+            }
+            if matches!(target_kind, LocalKind::Json) {
+                return LocalKind::Json;
             }
             // An element read keeps the container's element kind, which is what
             // makes `letters[0]` print text instead of the element's pointer.
@@ -943,6 +956,19 @@ pub(super) fn infer_expr_kind(
                         Box::new(LocalKind::String),
                     );
                 }
+                // `json` answers a node tree from `parse` and text from
+                // `stringify`.
+                if let HirExpr::Identifier(rec_name, _) = &**receiver
+                    && rec_name == "json"
+                    && !locals.contains_key(rec_name)
+                    && functions.builtin_is_unshadowed(rec_name)
+                {
+                    return match method_name.as_str() {
+                        "parse" => LocalKind::Json,
+                        "stringify" => LocalKind::String,
+                        _ => LocalKind::Unknown,
+                    };
+                }
                 // `math` helpers answer numbers; the integer-valued ones print as
                 // integers, which the representation alone cannot distinguish.
                 if let HirExpr::Identifier(rec_name, _) = &**receiver
@@ -1146,6 +1172,7 @@ pub(super) fn infer_expr_type(
             Ok(match target_kind {
                 LocalKind::List(element) => kind_wasm_type(&element),
                 LocalKind::Dict(_, value) => kind_wasm_type(&value),
+                LocalKind::Json => WasmType::I32,
                 LocalKind::Bytes => WasmType::I64,
                 _ => WasmType::I64,
             })
@@ -1251,6 +1278,14 @@ pub(super) fn infer_expr_type(
                 && !locals.contains_key(module)
                 && module == "url"
             {
+                return Ok(WasmType::I32);
+            }
+            if let HirExpr::Dot(receiver, _, _) = &**callee
+                && let HirExpr::Identifier(module, _) = &**receiver
+                && !locals.contains_key(module)
+                && module == "json"
+            {
+                // `parse` answers a node handle, `stringify` a String handle.
                 return Ok(WasmType::I32);
             }
             if let HirExpr::Dot(receiver, method_name, _) = &**callee
@@ -2433,7 +2468,10 @@ pub(super) fn collect_expr_strings(
                 collect_expr_strings(field_expr, static_strings, data_segments, next_offset);
             }
         }
-        HirExpr::Dot(receiver, _, _) => {
+        HirExpr::Dot(receiver, field, _) => {
+            // Field names are interned too: a Json or url dict read by field
+            // name hashes the pooled string at runtime.
+            add_static_string(field, static_strings, data_segments, next_offset);
             collect_expr_strings(receiver, static_strings, data_segments, next_offset);
         }
         HirExpr::OrElse(left, right, _) => {
@@ -2468,6 +2506,7 @@ pub(super) fn kind_wasm_type(kind: &LocalKind) -> WasmType {
         | LocalKind::List(_)
         | LocalKind::Dict(..)
         | LocalKind::Bytes
+        | LocalKind::Json
         | LocalKind::Struct(_)
         | LocalKind::Fn(_)
         | LocalKind::Range

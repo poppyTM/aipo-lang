@@ -18,7 +18,7 @@
 | Stack VM | 36/36 | 0 | 36/36 | Referência de semântica |
 | RegVM | 36/36 | 0 | 36/36 | Closures e `fn` aninhado com captura compartilham uma célula por local capturado; `async`/`await`, combinadores e grupos rodam nativos |
 | JavaScript | 36/36 | 0 | 36/36 | Bundle ESM; requer Node com ESM. Módulos de host (`env`, `fs`, `sh`) são recusados na compilação com `AIPO_COMPILE_JS_UNSUPPORTED` |
-| WebAssembly | 36/36 | — | 36/36 | Cobre o corpus inteiro: closures com captura compartilhada (ABI uniforme `(i64..) -> i64`), módulo `string` completo (NFC, case folding, trim Unicode), `Dict` posicional, `time`, `encoding` completo (base64/base64url/hex/utf8 com falhas recuperáveis), `Bytes.decode`/`String.encode`, `log`, `path`, `binary` (endians explícitos, varint), `random` (SplitMix64 determinístico, módulo e `Rng`), prelude `copy`/`same`/`some`, `dict.get` com sentinela por tipo, `await`/`task.spawn`/`task.all`/`race`/`timeout`/groups e contratos `T?`. Recusas que restarem continuam declaradas com `AIPO_COMPILE_WASM_UNSUPPORTED` e a receita `use --engine=vm` |
+| WebAssembly | 36/36 | — | 36/36 | Cobre o corpus inteiro: closures com captura compartilhada (ABI uniforme `(i64..) -> i64`), módulo `string` completo (NFC, case folding, trim Unicode), `Dict` posicional, `time`, `encoding` completo (base64/base64url/hex/utf8 com falhas recuperáveis), `Bytes.decode`/`String.encode`, `log`, `path`, `binary` (endians explícitos, varint), `random` (SplitMix64 determinístico, módulo e `Rng`), `url.parse`, `json` (parse/stringify com redação de erro serde), prelude `copy`/`same`/`some`, `dict.get` com sentinela por tipo, `await`/`task.spawn`/`task.all`/`race`/`timeout`/groups e contratos `T?`. Recusas que restarem continuam declaradas com `AIPO_COMPILE_WASM_UNSUPPORTED` e a receita `use --engine=vm` |
 
 ## Exemplos executáveis
 
@@ -92,7 +92,9 @@ Divergências conhecidas fora do corpus, todas declaradas ou restritas:
 
 | Situação | VM | WebAssembly |
 | --- | --- | --- |
-| `dict` com valores de tipos misturados | heterogêneo | slot tipado: leituras fora do kind aprendido do dict imprimem/guardam errado (limitação prévia, não do `get`) |
+| `dict`/`list` com valores de tipos misturados | heterogêneo | slot tipado: leituras fora do kind aprendido do container imprimem/guardam errado (limitação prévia, não do `get`/`stringify`); ciclo escondido atrás de elemento escalar tipado não é detectado pelo `stringify` |
+| operações sobre valor de `json.parse` (`v + 1`, `v == 1`, `v is Int`) | operam no valor desembrulhado | recusa na compilação: a tag do nó só é legível por print/index/campo/`len`/`stringify` |
+| Float integral com |valor| ≥ 2^63 em `String(f)`, display ou `stringify` | imprime a expansão decimal exata | trap de overflow no helper de texto do backend (limitação prévia do `float_to_str`) |
 | `xs.len` sem chamada | valor de método; imprime `<fn len>` | lê a contagem; guardar e chamar (`let f = xs.len; f()`) cai em trap — `xs.len()` funciona |
 | `or_else` com operandos de tipos diferentes | aceita; o fallback só roda em falha | recusa na compilação: um único tipo de resultado no slot — inclusive `Bytes or_else String`, cujos handles `i32` imprimem diferente (`<bytes>` vs payload) |
 | mensagem de um trap | texto específico da operação (`expected Int, Float, String, List, or Duration, found none and Int`) | mesmo código `AIPO_RT_*` e mesmo exit; o trap sai como `type mismatch` genérico. As mensagens de falha recuperável (`math.clamp bounds are inverted: 3 > 0`) são montadas na compilação com os valores, como na VM |

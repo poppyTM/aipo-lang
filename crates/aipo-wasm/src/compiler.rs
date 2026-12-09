@@ -58,6 +58,10 @@ pub(super) enum LocalKind {
     Dict(Box<LocalKind>, Box<LocalKind>),
     /// A `Bytes` value produced by `Bytes(len)`.
     Bytes,
+    /// A tagged JSON tree node from `json.parse` (`[tag][payload]` record).
+    /// Operations on it beyond print/index/field/len/stringify are refused:
+    /// the tag is only readable through those helpers.
+    Json,
     /// A value whose declared contract is `T?`: it is either a `T` or `none`.
     ///
     /// A type test cannot answer statically for this one, so `is T` narrows the
@@ -134,6 +138,16 @@ fn statically_not_string_or_list(kind: &LocalKind) -> bool {
         LocalKind::Unknown | LocalKind::Nullable(_) => false,
         LocalKind::String | LocalKind::List(_) => false,
         LocalKind::Cell(_, inner) => statically_not_string_or_list(inner),
+        _ => true,
+    }
+}
+
+/// Whether a value of this kind is provably not a `Bool`.
+fn statically_not_bool(kind: &LocalKind) -> bool {
+    match kind {
+        LocalKind::Unknown | LocalKind::Nullable(_) => false,
+        LocalKind::Bool => false,
+        LocalKind::Cell(_, inner) => statically_not_bool(inner),
         _ => true,
     }
 }
@@ -1531,6 +1545,11 @@ struct AsyncHelpers {
     /// Default-generator globals for `random.seed` and friends.
     rng_seed: u32,
     rng_step: u32,
+    /// Address of the shared sixteen-byte JSON `none` node.
+    json_none_ptr: i32,
+    /// Cycle-guard globals for the json.stringify conversion.
+    json_active_set: u32,
+    json_active_depth: u32,
 }
 
 /// Globals of the provisional-mutation journal.
@@ -2075,6 +2094,57 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         crate::encoding::BASE64_BITS,
         crate::encoding::HEX_ODD_LENGTH,
         crate::encoding::HEX_NON_DIGIT,
+        crate::json::PARSE_PREFIX,
+        crate::json::AT_LINE,
+        crate::json::COLUMN,
+        crate::json::EOF_VALUE,
+        crate::json::EOF_OBJECT,
+        crate::json::EOF_LIST,
+        crate::json::EOF_STRING,
+        crate::json::EXPECTED_VALUE,
+        crate::json::EXPECTED_IDENT,
+        crate::json::EXPECTED_COLON,
+        crate::json::EXPECTED_COMMA_OR_BRACE,
+        crate::json::EXPECTED_COMMA_OR_BRACKET,
+        crate::json::KEY_STRING,
+        crate::json::TRAILING_COMMA,
+        crate::json::TRAILING_CHARS,
+        crate::json::INVALID_NUMBER,
+        crate::json::INVALID_ESCAPE,
+        crate::json::CONTROL_CHAR,
+        crate::json::HEX_END,
+        crate::json::LONE_SURROGATE,
+        crate::json::DUP_PREFIX,
+        crate::json::DUP_SUFFIX,
+        crate::json::STRINGIFY_PREFIX,
+        crate::json::NONFINITE_MESSAGE,
+        crate::json::PARSE_NONFINITE_MESSAGE,
+        crate::json::CYCLE_MESSAGE,
+        crate::json::KEYS_PREFIX,
+        crate::json::NOT_SERIALIZABLE_SUFFIX,
+        "null",
+        "[",
+        "]",
+        "#{",
+        ", ",
+        ",\n",
+        ": ",
+        "}",
+        "[]",
+        "{}",
+        "  ",
+        "\n",
+        "{",
+        "Int",
+        "Float",
+        "Bool",
+        "String",
+        "Bytes",
+        "Range",
+        "Task",
+        "List",
+        "Dict",
+        "Function",
     ] {
         add_static_string(
             text,
@@ -2092,8 +2162,14 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
 
     // The base64 alphabets and decode table live beside the Unicode tables, for
     // the same reason: the allocator has to start above every static byte.
-    let (encoding_tables, next_static_offset) =
+    let (encoding_tables, mut next_static_offset) =
         crate::encoding::embed_tables(&mut emitter, next_static_offset);
+
+    // The shared JSON `none` node: sixteen zero bytes (tag 0, payload 0),
+    // answered directly for every JSON null.
+    let json_none_ptr = (next_static_offset + 7) & !7;
+    emitter.add_data_segment(0, json_none_ptr, vec![0u8; 16]);
+    next_static_offset = json_none_ptr + 16;
 
     for (offset, bytes) in data_segments {
         emitter.add_data_segment(0, offset, bytes);
@@ -2203,6 +2279,25 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         &ConstExpr::i64_const(0),
     );
     emitter.export_global("__aipo_rng_step", rng_step_idx);
+    // Active-container set for the json.stringify conversion cycle guard.
+    let json_active_set_idx = emitter.add_global(
+        GlobalType {
+            val_type: ValType::I32,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i32_const(0),
+    );
+    emitter.export_global("__aipo_json_active_set", json_active_set_idx);
+    let json_active_depth_idx = emitter.add_global(
+        GlobalType {
+            val_type: ValType::I64,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i64_const(0),
+    );
+    emitter.export_global("__aipo_json_active_depth", json_active_depth_idx);
 
     // Optional Host I/O Imports (Milestone 6 / ADP-013)
     let has_io = scan_program_for_io(program);
@@ -3946,6 +4041,184 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         },
     );
 
+    // JSON helpers: parser (recursive), display, escape, stringify, accessors.
+    let (float_to_str_idx_j, _, _) = functions["__aipo_float_to_str"];
+    let (bool_to_str_idx_j, _, _) = functions["__aipo_bool_to_str"];
+    let (list_add_idx_j, _, _) = functions["__aipo_list_add"];
+    let (dict_has_idx_j, _, _) = functions["__aipo_dict_has"];
+    let json_helpers = crate::json::JsonHelpers {
+        alloc: alloc_func_idx,
+        concat: concat_idx,
+        int_to_str: int_to_str_idx,
+        float_to_str: float_to_str_idx_j,
+        bool_to_str: bool_to_str_idx_j,
+        nfc: nfc_idx,
+        list_new: list_new_idx_c,
+        list_add: list_add_idx_j,
+        list_len: list_len_idx_c,
+        list_get: list_get_idx_c,
+        dict_new: dict_new_idx_c,
+        dict_set: dict_set_idx_r,
+        dict_has: dict_has_idx_j,
+        hash: string_hash_idx_r,
+        status: failure_globals.status_idx,
+        message: failure_globals.message_idx,
+    };
+    let json_consts = crate::json::JsonConsts {
+        parse_prefix: encoding_str(crate::json::PARSE_PREFIX),
+        at_line: encoding_str(crate::json::AT_LINE),
+        column: encoding_str(crate::json::COLUMN),
+        eof_value: encoding_str(crate::json::EOF_VALUE),
+        eof_object: encoding_str(crate::json::EOF_OBJECT),
+        eof_list: encoding_str(crate::json::EOF_LIST),
+        eof_string: encoding_str(crate::json::EOF_STRING),
+        expected_value: encoding_str(crate::json::EXPECTED_VALUE),
+        expected_ident: encoding_str(crate::json::EXPECTED_IDENT),
+        expected_colon: encoding_str(crate::json::EXPECTED_COLON),
+        expected_comma_brace: encoding_str(crate::json::EXPECTED_COMMA_OR_BRACE),
+        expected_comma_bracket: encoding_str(crate::json::EXPECTED_COMMA_OR_BRACKET),
+        key_string: encoding_str(crate::json::KEY_STRING),
+        trailing_comma: encoding_str(crate::json::TRAILING_COMMA),
+        trailing_chars: encoding_str(crate::json::TRAILING_CHARS),
+        invalid_number: encoding_str(crate::json::INVALID_NUMBER),
+        invalid_escape: encoding_str(crate::json::INVALID_ESCAPE),
+        control_char: encoding_str(crate::json::CONTROL_CHAR),
+        hex_end: encoding_str(crate::json::HEX_END),
+        lone_surrogate: encoding_str(crate::json::LONE_SURROGATE),
+        dup_prefix: encoding_str(crate::json::DUP_PREFIX),
+        dup_suffix: encoding_str(crate::json::DUP_SUFFIX),
+        stringify_prefix: encoding_str(crate::json::STRINGIFY_PREFIX),
+        nonfinite: encoding_str(crate::json::NONFINITE_MESSAGE),
+        parse_nonfinite: encoding_str(crate::json::PARSE_NONFINITE_MESSAGE),
+        null_str: encoding_str("null"),
+        open_list: encoding_str("["),
+        close_list: encoding_str("]"),
+        open_dict: encoding_str("#{"),
+        close_brace: encoding_str("}"),
+        comma_sep: encoding_str(", "),
+        colon_sep: encoding_str(": "),
+        none_str: encoding_str("none"),
+        empty_str: encoding_str(""),
+        empty_list: encoding_str("[]"),
+        empty_dict: encoding_str("{}"),
+        indent2: encoding_str("  "),
+        nl: encoding_str("\n"),
+        open_brace: encoding_str("{"),
+        comma_nl: encoding_str(",\n"),
+    };
+    let json_parse_string_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_json_parse_string",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || crate::json::build_json_parse_string_function(&json_helpers, &json_consts),
+    );
+    let json_parse_number_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_json_parse_number",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || crate::json::build_json_parse_number_function(&json_helpers, &json_consts),
+    );
+    let json_parse_value_self = emitter.next_func_idx();
+    let json_parse_value_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_json_parse_value",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::json::build_json_parse_value_function(
+                json_parse_value_self,
+                json_parse_string_idx,
+                json_parse_number_idx,
+                &json_helpers,
+                &json_consts,
+                json_none_ptr,
+            )
+        },
+    );
+    let _json_parse_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_json_parse",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::json::build_json_parse_function(
+                json_parse_value_idx,
+                &json_helpers,
+                &json_consts,
+            )
+        },
+    );
+    let json_display_self = emitter.next_func_idx();
+    let _json_display_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_json_display",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || crate::json::build_json_display_function(json_display_self, &json_helpers, &json_consts),
+    );
+    let json_escape_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_json_escape",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || crate::json::build_json_escape_function(&json_helpers),
+    );
+    let json_stringify_self = emitter.next_func_idx();
+    let _json_stringify_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_json_stringify",
+        &[WasmType::I32, WasmType::I32, WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::json::build_json_stringify_function(
+                json_stringify_self,
+                json_escape_idx,
+                &json_helpers,
+                &json_consts,
+            )
+        },
+    );
+    let _json_get_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_json_get",
+        &[WasmType::I32, WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::json::build_json_get_function(
+                string_hash_idx_r,
+                dict_lookup_idx_r,
+                dict_has_idx_j,
+            )
+        },
+    );
+    let _json_index_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_json_index",
+        &[WasmType::I32, WasmType::I64],
+        &[WasmType::I32],
+        || crate::json::build_json_index_function(list_len_idx_c, list_get_idx_c),
+    );
+    let (str_len_idx_j, _, _) = functions["__aipo_str_len"];
+    let _json_len_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_json_len",
+        &[WasmType::I32],
+        &[WasmType::I64],
+        || crate::json::build_json_len_function(str_len_idx_j, list_len_idx_c),
+    );
+
     let async_helpers = AsyncHelpers {
         task_create_idx: task_create_func_idx,
         await_idx: await_func_idx,
@@ -3970,6 +4243,9 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         env_global,
         rng_seed: rng_seed_idx,
         rng_step: rng_step_idx,
+        json_none_ptr,
+        json_active_set: json_active_set_idx,
+        json_active_depth: json_active_depth_idx,
     };
 
     // Defaults are applied here, at the call site: the callee's own runtime
@@ -10312,6 +10588,11 @@ fn compile_print_arg(
                     func.instruction(&Instruction::I32Const(none_ptr));
                     func.instruction(&Instruction::Call(io.print_str_idx));
                 }
+                LocalKind::Json => {
+                    let (idx, _, _) = functions["__aipo_json_display"];
+                    func.instruction(&Instruction::Call(idx));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                }
                 LocalKind::Struct(name) if name == "Rng" => {
                     // Canon renders the generator as `Rng{seed: …, step: …}`;
                     // the handle is the backing dict, so both fields read back
@@ -10816,6 +11097,17 @@ fn compile_expr(
             Ok(WasmType::I32)
         }
         HirExpr::Unary(op, inner, span) => {
+            if matches!(
+                infer_expr_kind(inner, locals, functions, table_indices, anon_map),
+                LocalKind::Json
+            ) {
+                return Err(WasmCompileError::UnsupportedExpr {
+                    message: "operations on a `json.parse` value are not implemented \
+                             in the Wasm backend; use --engine=vm"
+                        .into(),
+                    span: *span,
+                });
+            }
             let inner_ty = compile_expr(
                 inner,
                 func,
@@ -10868,6 +11160,39 @@ fn compile_expr(
             }
         }
         HirExpr::Binary(op, left, right, span) => {
+            // Operations on a tagged JSON tree beyond print/index/field/len
+            // would need runtime tag dispatch the backend does not emit.
+            {
+                fn is_json_kind(kind: &LocalKind) -> bool {
+                    match kind {
+                        LocalKind::Cell(_, inner) | LocalKind::Nullable(inner) => {
+                            is_json_kind(inner)
+                        }
+                        LocalKind::Json => true,
+                        _ => false,
+                    }
+                }
+                if is_json_kind(&infer_expr_kind(
+                    left,
+                    locals,
+                    functions,
+                    table_indices,
+                    anon_map,
+                )) || is_json_kind(&infer_expr_kind(
+                    right,
+                    locals,
+                    functions,
+                    table_indices,
+                    anon_map,
+                )) {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: "operations on a `json.parse` value are not implemented \
+                                 in the Wasm backend; use --engine=vm"
+                            .into(),
+                        span: *span,
+                    });
+                }
+            }
             if matches!(op, BinaryOp::Is | BinaryOp::IsNullable) {
                 // A core conversion whose builtin name the program redeclares no longer
                 // produces its nominal value, so the static kind of the operand is not
@@ -12371,6 +12696,7 @@ fn compile_expr(
                         | LocalKind::List(_)
                         | LocalKind::Dict(..)
                         | LocalKind::Bytes
+                        | LocalKind::Json
                         | LocalKind::Struct(_)
                         | LocalKind::Fn(_)
                         | LocalKind::Task
@@ -13452,6 +13778,244 @@ fn compile_expr(
                 let (idx, _, _) = functions["__aipo_url_parse"];
                 func.instruction(&Instruction::Call(idx));
                 return Ok(WasmType::I32);
+            }
+
+            // Case 0.46h: `json.stringify(...)`.
+            if let HirExpr::Dot(base, method_name, _) = &**callee
+                && let HirExpr::Identifier(mod_name, _) = &**base
+                && mod_name == "json"
+                && !locals.contains_key(mod_name)
+                && method_name == "stringify"
+            {
+                if !matches!(args.len(), 1 | 2) {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    func.instruction(&Instruction::I32Const(0));
+                    return Ok(WasmType::I32);
+                }
+                if args.len() == 2
+                    && statically_not_bool(&infer_expr_kind(
+                        &args[1].value,
+                        locals,
+                        functions,
+                        table_indices,
+                        anon_map,
+                    ))
+                {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                }
+                fn unwrap_cell_kind(kind: &LocalKind) -> &LocalKind {
+                    match kind {
+                        LocalKind::Cell(_, inner) => unwrap_cell_kind(inner),
+                        other => other,
+                    }
+                }
+                let arg_kind =
+                    infer_expr_kind(&args[0].value, locals, functions, table_indices, anon_map);
+                let kind = unwrap_cell_kind(&arg_kind).clone();
+                if matches!(kind, LocalKind::Struct(_) | LocalKind::Unknown) {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: "`json.stringify` of this value kind is not implemented; \
+                                 use --engine=vm"
+                            .into(),
+                        span: *span,
+                    });
+                }
+                let depth = call_depth.min(7);
+                if matches!(kind, LocalKind::Json) {
+                    let arg_ty = compile_expr(
+                        &args[0].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, arg_ty, WasmType::I32);
+                    if args.len() == 2 {
+                        let pretty_ty = compile_expr(
+                            &args[1].value,
+                            func,
+                            locals,
+                            functions,
+                            control_stack,
+                            structs,
+                            static_strings,
+                            table_indices,
+                            anon_map,
+                            indirect_sigs,
+                            alloc_func_idx,
+                            async_helpers,
+                            struct_depth,
+                            call_depth,
+                        )?;
+                        coerce_type(func, pretty_ty, WasmType::I32);
+                    } else {
+                        func.instruction(&Instruction::I32Const(0));
+                    }
+                    func.instruction(&Instruction::I32Const(0));
+                    let (idx, _, _) = functions["__aipo_json_stringify"];
+                    func.instruction(&Instruction::Call(idx));
+                    return Ok(WasmType::I32);
+                }
+                // Regular value: convert to a node tree (with the active-set
+                // cycle guard), then serialize. The pretty argument compiles
+                // after the conversion, matching canon's evaluation order.
+                let set_local = async_helpers.json_active_set;
+                let depth_local = async_helpers.json_active_depth;
+                let node_temp = locals[&format!("__i32_temp_{depth}")].0;
+                let pretty_temp = locals[&format!("__i32_temp_{}", (depth + 1).min(7))].0;
+                func.instruction(&Instruction::I32Const(2048));
+                func.instruction(&Instruction::Call(alloc_func_idx));
+                func.instruction(&Instruction::GlobalSet(set_local));
+                func.instruction(&Instruction::I64Const(0));
+                func.instruction(&Instruction::GlobalSet(depth_local));
+                compile_expr(
+                    &args[0].value,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                emit_convert_json(
+                    func,
+                    &kind,
+                    false,
+                    locals,
+                    functions,
+                    structs,
+                    static_strings,
+                    alloc_func_idx,
+                    async_helpers.fail_globals,
+                    *span,
+                    async_helpers.json_none_ptr,
+                    set_local,
+                    depth_local,
+                    0,
+                )?;
+                func.instruction(&Instruction::LocalSet(node_temp));
+                if args.len() == 2 {
+                    let pretty_ty = compile_expr(
+                        &args[1].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, pretty_ty, WasmType::I32);
+                } else {
+                    func.instruction(&Instruction::I32Const(0));
+                }
+                func.instruction(&Instruction::LocalSet(pretty_temp));
+                func.instruction(&Instruction::LocalGet(node_temp));
+                func.instruction(&Instruction::I32Eqz);
+                func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                func.instruction(&Instruction::I32Const(0));
+                func.instruction(&Instruction::Else);
+                func.instruction(&Instruction::LocalGet(node_temp));
+                func.instruction(&Instruction::LocalGet(pretty_temp));
+                func.instruction(&Instruction::I32Const(0));
+                let (idx, _, _) = functions["__aipo_json_stringify"];
+                func.instruction(&Instruction::Call(idx));
+                func.instruction(&Instruction::End);
+                return Ok(WasmType::I32);
+            }
+
+            // Case 0.46h: `json.parse(...)` and `len()` on a Json node.
+            if let HirExpr::Dot(base, method_name, _) = &**callee
+                && let HirExpr::Identifier(mod_name, _) = &**base
+                && mod_name == "json"
+                && !locals.contains_key(mod_name)
+                && method_name == "parse"
+            {
+                if args.len() != 1 {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    func.instruction(&Instruction::I32Const(0));
+                    return Ok(WasmType::I32);
+                }
+                if statically_not_string(&infer_expr_kind(
+                    &args[0].value,
+                    locals,
+                    functions,
+                    table_indices,
+                    anon_map,
+                )) {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                }
+                let arg_ty = compile_expr(
+                    &args[0].value,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, arg_ty, WasmType::I32);
+                let (idx, _, _) = functions["__aipo_json_parse"];
+                func.instruction(&Instruction::Call(idx));
+                return Ok(WasmType::I32);
+            }
+            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+                && method_name == "len"
+                && args.is_empty()
+                && matches!(
+                    infer_expr_kind(receiver, locals, functions, table_indices, anon_map),
+                    LocalKind::Json
+                )
+            {
+                let r_ty = compile_expr(
+                    receiver,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, r_ty, WasmType::I32);
+                let (idx, _, _) = functions["__aipo_json_len"];
+                func.instruction(&Instruction::Call(idx));
+                return Ok(WasmType::I64);
             }
 
             // Case 0.47: `math.<fn>(...)` module calls.
@@ -17575,6 +18139,44 @@ fn compile_expr(
                 func.instruction(&Instruction::I32WrapI64);
                 return Ok(WasmType::I32);
             }
+            // Field and `len` reads on a Json node go through the tag-aware
+            // helpers.
+            if matches!(
+                infer_expr_kind(receiver, locals, functions, table_indices, anon_map),
+                LocalKind::Json
+            ) {
+                let r_ty = compile_expr(
+                    receiver,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, r_ty, WasmType::I32);
+                if field_name == "len" {
+                    let (idx, _, _) = functions["__aipo_json_len"];
+                    func.instruction(&Instruction::Call(idx));
+                    return Ok(WasmType::I64);
+                }
+                func.instruction(&Instruction::I32Const(
+                    static_strings
+                        .get(field_name.as_str())
+                        .copied()
+                        .unwrap_or_default(),
+                ));
+                let (idx, _, _) = functions["__aipo_json_get"];
+                func.instruction(&Instruction::Call(idx));
+                return Ok(WasmType::I32);
+            }
             // `Rng.seed` / `Rng.step` read the backing dict entries.
             if matches!(field_name.as_str(), "seed" | "step")
                 && matches!(
@@ -18111,6 +18713,99 @@ fn compile_expr(
         }
         HirExpr::Index(target, index, span) => {
             let target_kind = infer_expr_kind(target, locals, functions, table_indices, anon_map);
+
+            // A Json node reads through the tag-aware helpers: a String index
+            // looks a dict key up, an Int index reads a list element.
+            if matches!(target_kind, LocalKind::Json) {
+                if matches!(&**index, HirExpr::Binary(BinaryOp::Range, ..)) {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: "slicing a `json.parse` value is not implemented; \
+                                 use --engine=vm"
+                            .into(),
+                        span: *span,
+                    });
+                }
+                let index_kind = infer_expr_kind(index, locals, functions, table_indices, anon_map);
+                fn unwrap_index_kind(kind: &LocalKind) -> &LocalKind {
+                    match kind {
+                        LocalKind::Cell(_, inner) | LocalKind::Nullable(inner) => {
+                            unwrap_index_kind(inner)
+                        }
+                        other => other,
+                    }
+                }
+                let t_ty = compile_expr(
+                    target,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, t_ty, WasmType::I32);
+                match unwrap_index_kind(&index_kind) {
+                    LocalKind::String => {
+                        let i_ty = compile_expr(
+                            index,
+                            func,
+                            locals,
+                            functions,
+                            control_stack,
+                            structs,
+                            static_strings,
+                            table_indices,
+                            anon_map,
+                            indirect_sigs,
+                            alloc_func_idx,
+                            async_helpers,
+                            struct_depth,
+                            call_depth,
+                        )?;
+                        coerce_type(func, i_ty, WasmType::I32);
+                        let (idx, _, _) = functions["__aipo_json_get"];
+                        func.instruction(&Instruction::Call(idx));
+                        return Ok(WasmType::I32);
+                    }
+                    LocalKind::Int => {
+                        let i_ty = compile_expr(
+                            index,
+                            func,
+                            locals,
+                            functions,
+                            control_stack,
+                            structs,
+                            static_strings,
+                            table_indices,
+                            anon_map,
+                            indirect_sigs,
+                            alloc_func_idx,
+                            async_helpers,
+                            struct_depth,
+                            call_depth,
+                        )?;
+                        coerce_type(func, i_ty, WasmType::I64);
+                        let (idx, _, _) = functions["__aipo_json_index"];
+                        func.instruction(&Instruction::Call(idx));
+                        return Ok(WasmType::I32);
+                    }
+                    _ => {
+                        return Err(WasmCompileError::UnsupportedExpr {
+                            message: "indexing a `json.parse` value with a non-String/non-Int \
+                                     key is not implemented; use --engine=vm"
+                                .into(),
+                            span: *span,
+                        });
+                    }
+                }
+            }
 
             // A Range index reads a bound; a Dict index looks the key up.
             if matches!(target_kind, LocalKind::Range) {
@@ -19076,6 +19771,512 @@ fn coerce_to_bool(func: &mut Function, ty: WasmType) {
             func.instruction(&Instruction::F64Ne);
         }
     }
+}
+
+/// Emits a node allocation `[tag][payload]`; payload is in `payload_local`.
+fn emit_json_node(
+    func: &mut Function,
+    alloc_func_idx: u32,
+    tag: i32,
+    payload_local: u32,
+    node_local: u32,
+) {
+    func.instruction(&Instruction::I32Const(16));
+    func.instruction(&Instruction::Call(alloc_func_idx));
+    func.instruction(&Instruction::LocalSet(node_local));
+    func.instruction(&Instruction::LocalGet(node_local));
+    func.instruction(&Instruction::I32Const(tag));
+    func.instruction(&Instruction::I32Store(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalGet(node_local));
+    func.instruction(&Instruction::LocalGet(payload_local));
+    func.instruction(&Instruction::I64Store(MemArg {
+        offset: 8,
+        align: 3,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalGet(node_local));
+}
+
+/// Converts the value on the stack into a JSON node (see `crate::json`).
+/// `from_slot` marks container element loads, whose i64 slot carries the
+/// value. On a serialization failure the node is 0 and the failure globals
+/// hold canon's message. `active_set`/`active_depth` are the cycle guard:
+/// container pointers on the current conversion path.
+#[allow(clippy::too_many_arguments)]
+fn emit_convert_json(
+    func: &mut Function,
+    kind: &LocalKind,
+    from_slot: bool,
+    locals: &HashMap<String, (u32, WasmType, LocalKind)>,
+    functions: &FunctionTable,
+    _structs: &HashMap<String, StructLayout>,
+    static_strings: &HashMap<String, i32>,
+    alloc_func_idx: u32,
+    fail_globals: FailureGlobals,
+    span: SourceSpan,
+    none_node_ptr: i32,
+    active_set: u32,
+    active_depth: u32,
+    lvl: usize,
+) -> Result<(), WasmCompileError> {
+    fn unwrap(kind: &LocalKind) -> &LocalKind {
+        match kind {
+            LocalKind::Cell(_, inner) | LocalKind::Nullable(inner) => unwrap(inner),
+            other => other,
+        }
+    }
+    let kind = unwrap(kind);
+    let slot = |off: usize| locals[&format!("__i32_temp_{}", (lvl * 3 + off).min(7))].0;
+    let slot64 = |off: usize| locals[&format!("__i64_temp_{}", (lvl * 3 + off).min(7))].0;
+    let (concat_idx, _, _) = functions["__aipo_str_concat"];
+    let str_ptr = |text: &str| static_strings.get(text).copied().unwrap_or_default();
+    let fail_msg = |func: &mut Function, parts: &[i32]| {
+        let msg_temp = slot(2);
+        func.instruction(&Instruction::I32Const(parts[0]));
+        for part in &parts[1..] {
+            func.instruction(&Instruction::I32Const(*part));
+            func.instruction(&Instruction::Call(concat_idx));
+        }
+        func.instruction(&Instruction::LocalSet(msg_temp));
+        func.instruction(&Instruction::LocalGet(msg_temp));
+        func.instruction(&Instruction::GlobalSet(fail_globals.message_idx));
+        func.instruction(&Instruction::I32Const(1));
+        func.instruction(&Instruction::GlobalSet(fail_globals.status_idx));
+        func.instruction(&Instruction::I32Const(0));
+    };
+
+    match kind {
+        LocalKind::None => {
+            func.instruction(&Instruction::Drop);
+            func.instruction(&Instruction::I32Const(none_node_ptr));
+        }
+        LocalKind::Bool => {
+            if from_slot {
+                func.instruction(&Instruction::I32WrapI64);
+            }
+            func.instruction(&Instruction::I64ExtendI32U);
+            func.instruction(&Instruction::LocalSet(slot64(0)));
+            emit_json_node(func, alloc_func_idx, 1, slot64(0), slot(1));
+        }
+        LocalKind::Int => {
+            func.instruction(&Instruction::LocalSet(slot64(0)));
+            emit_json_node(func, alloc_func_idx, 2, slot64(0), slot(1));
+        }
+        LocalKind::Float => {
+            if !from_slot {
+                func.instruction(&Instruction::I64ReinterpretF64);
+            }
+            func.instruction(&Instruction::LocalSet(slot64(0)));
+            emit_json_node(func, alloc_func_idx, 3, slot64(0), slot(1));
+        }
+        LocalKind::String => {
+            if from_slot {
+                func.instruction(&Instruction::I32WrapI64);
+            }
+            func.instruction(&Instruction::I64ExtendI32U);
+            func.instruction(&Instruction::LocalSet(slot64(0)));
+            emit_json_node(func, alloc_func_idx, 4, slot64(0), slot(1));
+        }
+        LocalKind::Bytes | LocalKind::Fn(_) | LocalKind::Task | LocalKind::Range => {
+            func.instruction(&Instruction::Drop);
+            let label = kind_label(kind);
+            fail_msg(
+                func,
+                &[
+                    str_ptr(crate::json::STRINGIFY_PREFIX),
+                    str_ptr(label),
+                    str_ptr(crate::json::NOT_SERIALIZABLE_SUFFIX),
+                ],
+            );
+        }
+        LocalKind::List(element) => {
+            if from_slot {
+                func.instruction(&Instruction::I32WrapI64);
+            }
+            func.instruction(&Instruction::LocalSet(slot(0)));
+            // Cycle scan over the active set.
+            i32c_local(func, 0);
+            func.instruction(&Instruction::LocalSet(slot(2)));
+            i64c_local(func, 0);
+            func.instruction(&Instruction::LocalSet(slot64(2)));
+            func.instruction(&Instruction::Block(BlockType::Empty));
+            func.instruction(&Instruction::Loop(BlockType::Empty));
+            func.instruction(&Instruction::LocalGet(slot64(2)));
+            func.instruction(&Instruction::GlobalGet(active_depth));
+            func.instruction(&Instruction::I64GeS);
+            func.instruction(&Instruction::BrIf(1));
+            func.instruction(&Instruction::GlobalGet(active_set));
+            func.instruction(&Instruction::LocalGet(slot64(2)));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::I32Const(8));
+            func.instruction(&Instruction::I32Mul);
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::I64Load(MemArg {
+                offset: 0,
+                align: 3,
+                memory_index: 0,
+            }));
+            func.instruction(&Instruction::LocalGet(slot(0)));
+            func.instruction(&Instruction::I64ExtendI32U);
+            func.instruction(&Instruction::I64Eq);
+            func.instruction(&Instruction::If(BlockType::Empty));
+            func.instruction(&Instruction::I32Const(1));
+            func.instruction(&Instruction::LocalSet(slot(2)));
+            // Depth 2 from inside the If: 0=If, 1=Loop, 2=outer Block.
+            func.instruction(&Instruction::Br(2));
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::LocalGet(slot64(2)));
+            func.instruction(&Instruction::I64Const(1));
+            func.instruction(&Instruction::I64Add);
+            func.instruction(&Instruction::LocalSet(slot64(2)));
+            func.instruction(&Instruction::Br(0));
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::LocalGet(slot(2)));
+            func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            fail_msg(
+                func,
+                &[
+                    str_ptr(crate::json::STRINGIFY_PREFIX),
+                    str_ptr(crate::json::CYCLE_MESSAGE),
+                ],
+            );
+            func.instruction(&Instruction::Else);
+            func.instruction(&Instruction::GlobalGet(active_set));
+            func.instruction(&Instruction::GlobalGet(active_depth));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::I32Const(8));
+            func.instruction(&Instruction::I32Mul);
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::LocalGet(slot(0)));
+            func.instruction(&Instruction::I64ExtendI32U);
+            func.instruction(&Instruction::I64Store(MemArg {
+                offset: 0,
+                align: 3,
+                memory_index: 0,
+            }));
+            func.instruction(&Instruction::GlobalGet(active_depth));
+            func.instruction(&Instruction::I64Const(1));
+            func.instruction(&Instruction::I64Add);
+            func.instruction(&Instruction::GlobalSet(active_depth));
+            func.instruction(&Instruction::I32Const(0));
+            let (list_new_idx, _, _) = functions["__aipo_list_new"];
+            func.instruction(&Instruction::Call(list_new_idx));
+            func.instruction(&Instruction::LocalSet(slot(1)));
+            i32c_local(func, 0);
+            func.instruction(&Instruction::LocalSet(slot(2)));
+            func.instruction(&Instruction::I64Const(0));
+            func.instruction(&Instruction::LocalSet(slot64(2)));
+            func.instruction(&Instruction::I64Const(0));
+            func.instruction(&Instruction::LocalSet(slot64(1)));
+            func.instruction(&Instruction::LocalGet(slot(0)));
+            let (list_len_idx, _, _) = functions["__aipo_list_len"];
+            func.instruction(&Instruction::Call(list_len_idx));
+            func.instruction(&Instruction::LocalSet(slot64(0)));
+            func.instruction(&Instruction::Block(BlockType::Empty));
+            func.instruction(&Instruction::Loop(BlockType::Empty));
+            func.instruction(&Instruction::LocalGet(slot64(1)));
+            func.instruction(&Instruction::LocalGet(slot64(0)));
+            func.instruction(&Instruction::I64GeS);
+            func.instruction(&Instruction::BrIf(1));
+            func.instruction(&Instruction::LocalGet(slot64(2)));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::BrIf(1));
+            func.instruction(&Instruction::LocalGet(slot(0)));
+            func.instruction(&Instruction::LocalGet(slot64(1)));
+            func.instruction(&Instruction::I32WrapI64);
+            let (list_get_idx, _, _) = functions["__aipo_list_get"];
+            func.instruction(&Instruction::Call(list_get_idx));
+            emit_convert_json(
+                func,
+                element,
+                true,
+                locals,
+                functions,
+                _structs,
+                static_strings,
+                alloc_func_idx,
+                fail_globals,
+                span,
+                none_node_ptr,
+                active_set,
+                active_depth,
+                lvl + 1,
+            )?;
+            func.instruction(&Instruction::LocalSet(slot(2)));
+            func.instruction(&Instruction::LocalGet(slot(2)));
+            func.instruction(&Instruction::I32Eqz);
+            func.instruction(&Instruction::If(BlockType::Empty));
+            func.instruction(&Instruction::I64Const(1));
+            func.instruction(&Instruction::LocalSet(slot64(2)));
+            func.instruction(&Instruction::Br(1));
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::LocalGet(slot(1)));
+            func.instruction(&Instruction::LocalGet(slot(2)));
+            func.instruction(&Instruction::I64ExtendI32U);
+            let (list_add_idx, _, _) = functions["__aipo_list_add"];
+            func.instruction(&Instruction::Call(list_add_idx));
+            func.instruction(&Instruction::Drop);
+            func.instruction(&Instruction::LocalGet(slot64(1)));
+            func.instruction(&Instruction::I64Const(1));
+            func.instruction(&Instruction::I64Add);
+            func.instruction(&Instruction::LocalSet(slot64(1)));
+            func.instruction(&Instruction::Br(0));
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::GlobalGet(active_depth));
+            func.instruction(&Instruction::I64Const(1));
+            func.instruction(&Instruction::I64Sub);
+            func.instruction(&Instruction::GlobalSet(active_depth));
+            func.instruction(&Instruction::LocalGet(slot64(2)));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            func.instruction(&Instruction::I32Const(0));
+            func.instruction(&Instruction::Else);
+            func.instruction(&Instruction::LocalGet(slot(1)));
+            func.instruction(&Instruction::I64ExtendI32U);
+            func.instruction(&Instruction::LocalSet(slot64(0)));
+            emit_json_node(func, alloc_func_idx, 5, slot64(0), slot(1));
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::End);
+        }
+        LocalKind::Dict(key_kind, value_kind) => {
+            if !matches!(unwrap(key_kind), LocalKind::String) {
+                if matches!(unwrap(key_kind), LocalKind::Unknown) {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: "`json.stringify` of a dictionary with unknown key kind; \
+                                 use --engine=vm"
+                            .into(),
+                        span,
+                    });
+                }
+                func.instruction(&Instruction::Drop);
+                let label = kind_label(unwrap(key_kind));
+                fail_msg(
+                    func,
+                    &[
+                        str_ptr(crate::json::STRINGIFY_PREFIX),
+                        str_ptr(crate::json::KEYS_PREFIX),
+                        str_ptr(label),
+                    ],
+                );
+                return Ok(());
+            }
+            if from_slot {
+                func.instruction(&Instruction::I32WrapI64);
+            }
+            func.instruction(&Instruction::LocalSet(slot(0)));
+            i32c_local(func, 0);
+            func.instruction(&Instruction::LocalSet(slot(2)));
+            i64c_local(func, 0);
+            func.instruction(&Instruction::LocalSet(slot64(2)));
+            func.instruction(&Instruction::Block(BlockType::Empty));
+            func.instruction(&Instruction::Loop(BlockType::Empty));
+            func.instruction(&Instruction::LocalGet(slot64(2)));
+            func.instruction(&Instruction::GlobalGet(active_depth));
+            func.instruction(&Instruction::I64GeS);
+            func.instruction(&Instruction::BrIf(1));
+            func.instruction(&Instruction::GlobalGet(active_set));
+            func.instruction(&Instruction::LocalGet(slot64(2)));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::I32Const(8));
+            func.instruction(&Instruction::I32Mul);
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::I64Load(MemArg {
+                offset: 0,
+                align: 3,
+                memory_index: 0,
+            }));
+            func.instruction(&Instruction::LocalGet(slot(0)));
+            func.instruction(&Instruction::I64ExtendI32U);
+            func.instruction(&Instruction::I64Eq);
+            func.instruction(&Instruction::If(BlockType::Empty));
+            func.instruction(&Instruction::I32Const(1));
+            func.instruction(&Instruction::LocalSet(slot(2)));
+            // Depth 2 from inside the If: 0=If, 1=Loop, 2=outer Block.
+            func.instruction(&Instruction::Br(2));
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::LocalGet(slot64(2)));
+            func.instruction(&Instruction::I64Const(1));
+            func.instruction(&Instruction::I64Add);
+            func.instruction(&Instruction::LocalSet(slot64(2)));
+            func.instruction(&Instruction::Br(0));
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::LocalGet(slot(2)));
+            func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            fail_msg(
+                func,
+                &[
+                    str_ptr(crate::json::STRINGIFY_PREFIX),
+                    str_ptr(crate::json::CYCLE_MESSAGE),
+                ],
+            );
+            func.instruction(&Instruction::Else);
+            func.instruction(&Instruction::GlobalGet(active_set));
+            func.instruction(&Instruction::GlobalGet(active_depth));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::I32Const(8));
+            func.instruction(&Instruction::I32Mul);
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::LocalGet(slot(0)));
+            func.instruction(&Instruction::I64ExtendI32U);
+            func.instruction(&Instruction::I64Store(MemArg {
+                offset: 0,
+                align: 3,
+                memory_index: 0,
+            }));
+            func.instruction(&Instruction::GlobalGet(active_depth));
+            func.instruction(&Instruction::I64Const(1));
+            func.instruction(&Instruction::I64Add);
+            func.instruction(&Instruction::GlobalSet(active_depth));
+            func.instruction(&Instruction::I32Const(0));
+            let (dict_new_idx, _, _) = functions["__aipo_dict_new"];
+            func.instruction(&Instruction::Call(dict_new_idx));
+            func.instruction(&Instruction::LocalSet(slot(1)));
+            i32c_local(func, 0);
+            func.instruction(&Instruction::LocalSet(slot(2)));
+            func.instruction(&Instruction::I64Const(0));
+            func.instruction(&Instruction::LocalSet(slot64(2)));
+            func.instruction(&Instruction::I64Const(0));
+            func.instruction(&Instruction::LocalSet(slot64(1)));
+            func.instruction(&Instruction::LocalGet(slot(0)));
+            func.instruction(&Instruction::I32Load(MemArg {
+                offset: 0,
+                align: 2,
+                memory_index: 0,
+            }));
+            func.instruction(&Instruction::I64ExtendI32U);
+            func.instruction(&Instruction::LocalSet(slot64(0)));
+            func.instruction(&Instruction::Block(BlockType::Empty));
+            func.instruction(&Instruction::Loop(BlockType::Empty));
+            func.instruction(&Instruction::LocalGet(slot64(1)));
+            func.instruction(&Instruction::LocalGet(slot64(0)));
+            func.instruction(&Instruction::I64GeS);
+            func.instruction(&Instruction::BrIf(1));
+            func.instruction(&Instruction::LocalGet(slot64(2)));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::BrIf(1));
+            // Key at entry+8, value slot at entry+16; value converts first.
+            func.instruction(&Instruction::LocalGet(slot(0)));
+            func.instruction(&Instruction::I32Const(8));
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::LocalGet(slot64(1)));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::I32Const(24));
+            func.instruction(&Instruction::I32Mul);
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::I64Load(MemArg {
+                offset: 16,
+                align: 3,
+                memory_index: 0,
+            }));
+            emit_convert_json(
+                func,
+                value_kind,
+                true,
+                locals,
+                functions,
+                _structs,
+                static_strings,
+                alloc_func_idx,
+                fail_globals,
+                span,
+                none_node_ptr,
+                active_set,
+                active_depth,
+                lvl + 1,
+            )?;
+            func.instruction(&Instruction::LocalSet(slot(2)));
+            func.instruction(&Instruction::LocalGet(slot(2)));
+            func.instruction(&Instruction::I32Eqz);
+            func.instruction(&Instruction::If(BlockType::Empty));
+            func.instruction(&Instruction::I64Const(1));
+            func.instruction(&Instruction::LocalSet(slot64(2)));
+            func.instruction(&Instruction::Br(1));
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::LocalGet(slot(1)));
+            func.instruction(&Instruction::LocalGet(slot(0)));
+            func.instruction(&Instruction::I32Const(8));
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::LocalGet(slot64(1)));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::I32Const(24));
+            func.instruction(&Instruction::I32Mul);
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::I64Load(MemArg {
+                offset: 8,
+                align: 3,
+                memory_index: 0,
+            }));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::Call(functions["__aipo_string_hash"].0));
+            func.instruction(&Instruction::LocalGet(slot(0)));
+            func.instruction(&Instruction::I32Const(8));
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::LocalGet(slot64(1)));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::I32Const(24));
+            func.instruction(&Instruction::I32Mul);
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::I64Load(MemArg {
+                offset: 8,
+                align: 3,
+                memory_index: 0,
+            }));
+            func.instruction(&Instruction::LocalGet(slot(2)));
+            func.instruction(&Instruction::I64ExtendI32U);
+            let (dict_set_idx, _, _) = functions["__aipo_dict_set"];
+            func.instruction(&Instruction::Call(dict_set_idx));
+            func.instruction(&Instruction::Drop);
+            func.instruction(&Instruction::LocalGet(slot64(1)));
+            func.instruction(&Instruction::I64Const(1));
+            func.instruction(&Instruction::I64Add);
+            func.instruction(&Instruction::LocalSet(slot64(1)));
+            func.instruction(&Instruction::Br(0));
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::GlobalGet(active_depth));
+            func.instruction(&Instruction::I64Const(1));
+            func.instruction(&Instruction::I64Sub);
+            func.instruction(&Instruction::GlobalSet(active_depth));
+            func.instruction(&Instruction::LocalGet(slot64(2)));
+            func.instruction(&Instruction::I32WrapI64);
+            func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            func.instruction(&Instruction::I32Const(0));
+            func.instruction(&Instruction::Else);
+            func.instruction(&Instruction::LocalGet(slot(1)));
+            func.instruction(&Instruction::I64ExtendI32U);
+            func.instruction(&Instruction::LocalSet(slot64(0)));
+            emit_json_node(func, alloc_func_idx, 6, slot64(0), slot(1));
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::End);
+        }
+        LocalKind::Nullable(_) | LocalKind::Cell(..) => {
+            unreachable!("nullable/cell kinds are unwrapped at entry")
+        }
+        LocalKind::Struct(_) | LocalKind::Json | LocalKind::Unknown => {
+            return Err(WasmCompileError::UnsupportedExpr {
+                message: "`json.stringify` of this value kind is not implemented; \
+                         use --engine=vm"
+                    .into(),
+                span,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn i32c_local(func: &mut Function, value: i32) {
+    func.instruction(&Instruction::I32Const(value));
+}
+
+fn i64c_local(func: &mut Function, value: i64) {
+    func.instruction(&Instruction::I64Const(value));
 }
 
 /// Pushes a rendering of the `f64` local `bound` for the `math.clamp` failure.
