@@ -99,6 +99,78 @@ fn statically_not_numeric(kind: &LocalKind) -> bool {
     }
 }
 
+/// Whether a value of this kind is provably not a `Bytes`.
+///
+/// `encoding.utf8_decode` insists on bytes — a `String` is a `TypeMismatch` in
+/// canon — so a kind that is concrete and different lets the emitter trap.
+fn statically_not_bytes(kind: &LocalKind) -> bool {
+    match kind {
+        LocalKind::Unknown | LocalKind::Nullable(_) => false,
+        LocalKind::Bytes => false,
+        LocalKind::Cell(_, inner) => statically_not_bytes(inner),
+        _ => true,
+    }
+}
+
+/// Whether a value of this kind can be neither a `String` nor a `Bytes`.
+///
+/// `encoding.*_encode` accepts both, so only a kind that is provably something
+/// else lets the emitter trap up front.
+fn statically_not_text_or_bytes(kind: &LocalKind) -> bool {
+    match kind {
+        LocalKind::Unknown | LocalKind::Nullable(_) => false,
+        LocalKind::String | LocalKind::Bytes => false,
+        LocalKind::Cell(_, inner) => statically_not_text_or_bytes(inner),
+        _ => true,
+    }
+}
+
+/// Whether two kinds share the `i32` representation but render differently.
+///
+/// `Bytes` prints as `<bytes>` while a `String` prints its payload, and `i32`
+/// cannot tell them apart, so `or_else` answering either one at runtime would
+/// have to guess how to print the result.
+fn ambiguous_i32_kinds(left: &LocalKind, right: &LocalKind) -> bool {
+    fn handle(kind: &LocalKind) -> Option<&'static str> {
+        match kind {
+            LocalKind::String => Some("String"),
+            LocalKind::Bytes => Some("Bytes"),
+            LocalKind::Bool => Some("Bool"),
+            LocalKind::List(_) => Some("List"),
+            LocalKind::Dict(..) => Some("Dict"),
+            LocalKind::Struct(_) => Some("Struct"),
+            LocalKind::Fn(_) => Some("Function"),
+            LocalKind::Task => Some("Task"),
+            LocalKind::Range => Some("Range"),
+            _ => None,
+        }
+    }
+    match (handle(left), handle(right)) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
+/// Registers one runtime helper: a type, a body, an export and a table entry.
+///
+/// Every helper in this backend is added the same four steps, and each one has to
+/// happen in the same order, so the boilerplate is folded into one place.
+fn add_runtime_helper(
+    emitter: &mut WasmEmitter,
+    functions: &mut FunctionTable,
+    name: &str,
+    params: &[WasmType],
+    results: &[WasmType],
+    build: impl FnOnce() -> Function,
+) -> u32 {
+    let fn_type = WasmFnType::new(params.to_vec(), results.to_vec());
+    let type_idx = emitter.add_type(fn_type.clone());
+    let func_idx = emitter.add_function(type_idx, build());
+    emitter.export_function(name, func_idx);
+    functions.insert(name.to_string(), (func_idx, type_idx, fn_type));
+    func_idx
+}
+
 /// Whether the VM would reject `op` for these two operand kinds.
 ///
 /// The answer is only trusted when both kinds are concrete: `Unknown` means the
@@ -1870,6 +1942,17 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         BYTE_RANGE_MESSAGE,
         INVARIANT_PREFIX,
         INVARIANT_SUFFIX,
+        "<bytes>",
+        crate::encoding::INVALID_UTF8_PREFIX,
+        crate::encoding::UTF8_SEQUENCE_PREFIX,
+        crate::encoding::UTF8_SEQUENCE_SUFFIX,
+        crate::encoding::UTF8_INCOMPLETE_PREFIX,
+        crate::encoding::UTF8_NOT_VALID,
+        crate::encoding::BASE64_PADDING,
+        crate::encoding::BASE64_CHARACTER,
+        crate::encoding::BASE64_BITS,
+        crate::encoding::HEX_ODD_LENGTH,
+        crate::encoding::HEX_NON_DIGIT,
     ] {
         add_static_string(
             text,
@@ -1884,6 +1967,11 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
     // above them.
     let (unicode_tables, next_static_offset) =
         crate::unicode::embed(&mut emitter, next_static_offset);
+
+    // The base64 alphabets and decode table live beside the Unicode tables, for
+    // the same reason: the allocator has to start above every static byte.
+    let (encoding_tables, next_static_offset) =
+        crate::encoding::embed_tables(&mut emitter, next_static_offset);
 
     for (offset, bytes) in data_segments {
         emitter.add_data_segment(0, offset, bytes);
@@ -3084,6 +3172,112 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
             bytes_slice_type_idx,
             bytes_slice_fn_type,
         ),
+    );
+
+    // Encoding helpers. They share the `[len][payload]` layout with `String` and
+    // `Bytes`; a decoder still copies, because `Bytes` is mutable and canon
+    // gives the decoded value independent bytes.
+    let encoding_str = |name: &str| static_strings.get(name).copied().unwrap_or_default();
+    let (concat_idx, _, _) = functions["__aipo_str_concat"];
+    let (int_to_str_idx, _, _) = functions["__aipo_int_to_str"];
+    let (nfc_idx, _, _) = functions["__aipo_nfc"];
+    let (trim_idx, _, _) = functions["__aipo_str_trim"];
+    let (bytes_new_idx, _, _) = functions["__aipo_bytes_new"];
+
+    let utf8_check_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_utf8_check",
+        &[WasmType::I32],
+        &[WasmType::I64],
+        crate::encoding::build_utf8_check_function,
+    );
+
+    let _bytes_decode_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_bytes_decode",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::encoding::build_bytes_decode_function(
+                utf8_check_idx,
+                bytes_slice_func_idx,
+                concat_idx,
+                int_to_str_idx,
+                failure_globals.status_idx,
+                failure_globals.message_idx,
+                encoding_str(crate::encoding::INVALID_UTF8_PREFIX),
+                encoding_str(crate::encoding::UTF8_SEQUENCE_PREFIX),
+                encoding_str(crate::encoding::UTF8_SEQUENCE_SUFFIX),
+                encoding_str(crate::encoding::UTF8_INCOMPLETE_PREFIX),
+            )
+        },
+    );
+
+    let _utf8_decode_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_utf8_decode",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::encoding::build_utf8_decode_function(
+                utf8_check_idx,
+                bytes_slice_func_idx,
+                nfc_idx,
+                failure_globals.status_idx,
+                failure_globals.message_idx,
+                encoding_str(crate::encoding::UTF8_NOT_VALID),
+            )
+        },
+    );
+
+    let _base64_encode_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_base64_encode",
+        &[WasmType::I32, WasmType::I32],
+        &[WasmType::I32],
+        || crate::encoding::build_base64_encode_function(alloc_func_idx, encoding_tables),
+    );
+
+    let _base64_decode_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_base64_decode",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::encoding::build_base64_decode_function(
+                trim_idx,
+                bytes_new_idx,
+                encoding_tables,
+                failure_globals.status_idx,
+                failure_globals.message_idx,
+                encoding_str(crate::encoding::BASE64_PADDING),
+                encoding_str(crate::encoding::BASE64_CHARACTER),
+                encoding_str(crate::encoding::BASE64_BITS),
+            )
+        },
+    );
+
+    let _hex_decode_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_hex_decode",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::encoding::build_hex_decode_function(
+                trim_idx,
+                bytes_new_idx,
+                failure_globals.status_idx,
+                failure_globals.message_idx,
+                encoding_str(crate::encoding::HEX_ODD_LENGTH),
+                encoding_str(crate::encoding::HEX_NON_DIGIT),
+            )
+        },
     );
 
     let async_helpers = AsyncHelpers {
@@ -9293,6 +9487,14 @@ fn compile_print_arg(
                     func.instruction(&Instruction::I32Const(none_ptr));
                     func.instruction(&Instruction::Call(io.print_str_idx));
                 }
+                LocalKind::Bytes => {
+                    // Canon renders a `Bytes` value as the literal `<bytes>`. Printing
+                    // its payload would emit raw bytes, which are usually not text.
+                    let bytes_ptr = static_strings.get("<bytes>").copied().unwrap_or_default();
+                    func.instruction(&Instruction::Drop);
+                    func.instruction(&Instruction::I32Const(bytes_ptr));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                }
                 LocalKind::List(element) => {
                     compile_print_list(
                         func,
@@ -11091,35 +11293,100 @@ fn compile_expr(
                 && mod_name == "encoding"
                 && !locals.contains_key(mod_name)
             {
-                if method_name == "hex_encode" && args.len() == 1 {
-                    let arg_ty = compile_expr(
-                        &args[0].value,
-                        func,
-                        locals,
-                        functions,
-                        control_stack,
-                        structs,
-                        static_strings,
-                        table_indices,
-                        anon_map,
-                        indirect_sigs,
-                        alloc_func_idx,
-                        async_helpers,
-                        struct_depth,
-                        call_depth,
-                    )?;
-                    coerce_type(func, arg_ty, WasmType::I32);
-                    let (hex_encode_idx, _, _) = functions["__aipo_hex_encode"];
-                    func.instruction(&Instruction::Call(hex_encode_idx));
+                let known = matches!(
+                    method_name.as_str(),
+                    "base64_encode"
+                        | "base64_decode"
+                        | "base64url_encode"
+                        | "base64url_decode"
+                        | "hex_encode"
+                        | "hex_decode"
+                        | "utf8_encode"
+                        | "utf8_decode"
+                );
+                if !known {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: format!(
+                            "`encoding.{method_name}` is not implemented in the Wasm backend; \
+                             use --engine=vm"
+                        ),
+                        span: *span,
+                    });
+                }
+                if args.len() != 1 {
+                    // Canon faults on the wrong argument count, and the count is
+                    // known here, so the program cannot do anything else.
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    func.instruction(&Instruction::I32Const(0));
                     return Ok(WasmType::I32);
                 }
-                return Err(WasmCompileError::UnsupportedExpr {
-                    message: format!(
-                        "`encoding.{method_name}` is not implemented in the Wasm backend; \
-                         use --engine=vm"
-                    ),
-                    span: *span,
-                });
+                let arg_kind =
+                    infer_expr_kind(&args[0].value, locals, functions, table_indices, anon_map);
+                let rejects = match method_name.as_str() {
+                    // `utf8_encode` takes a String; `utf8_decode` takes Bytes.
+                    "utf8_encode" => statically_not_string(&arg_kind),
+                    "utf8_decode" => statically_not_bytes(&arg_kind),
+                    // The base64 and hex encoders take either text or bytes.
+                    "base64_encode" | "base64url_encode" | "hex_encode" => {
+                        statically_not_text_or_bytes(&arg_kind)
+                    }
+                    // Every decoder takes text.
+                    _ => statically_not_string(&arg_kind),
+                };
+                if rejects {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                }
+                let arg_ty = compile_expr(
+                    &args[0].value,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, arg_ty, WasmType::I32);
+                match method_name.as_str() {
+                    "hex_encode" => {
+                        let (idx, _, _) = functions["__aipo_hex_encode"];
+                        func.instruction(&Instruction::Call(idx));
+                    }
+                    "base64_encode" | "base64url_encode" => {
+                        // `url` selects the URL-safe alphabet, which canon leaves
+                        // unpadded.
+                        let url = i32::from(method_name == "base64url_encode");
+                        func.instruction(&Instruction::I32Const(url));
+                        let (idx, _, _) = functions["__aipo_base64_encode"];
+                        func.instruction(&Instruction::Call(idx));
+                    }
+                    "utf8_encode" => {
+                        // A `Bytes` is mutable, so the text is copied.
+                        func.instruction(&Instruction::I32Const(0));
+                        func.instruction(&Instruction::I32Const(i32::MAX));
+                        let (idx, _, _) = functions["__aipo_bytes_slice"];
+                        func.instruction(&Instruction::Call(idx));
+                    }
+                    "hex_decode" => {
+                        let (idx, _, _) = functions["__aipo_hex_decode"];
+                        func.instruction(&Instruction::Call(idx));
+                    }
+                    "base64_decode" | "base64url_decode" => {
+                        let (idx, _, _) = functions["__aipo_base64_decode"];
+                        func.instruction(&Instruction::Call(idx));
+                    }
+                    _ => {
+                        let (idx, _, _) = functions["__aipo_utf8_decode"];
+                        func.instruction(&Instruction::Call(idx));
+                    }
+                }
+                return Ok(WasmType::I32);
             }
 
             // Case 0.47: `math.<fn>(...)` module calls.
@@ -12663,6 +12930,44 @@ fn compile_expr(
 
             // Case 0.79: receive-form method calls.
             //
+            // `String.encode()` / `encode_utf8()` answer a fresh `Bytes` buffer.
+            // Canon registers them as receiver methods only (`string.encode(s)` is
+            // an unknown member), so the module-form rewrite below cannot carry
+            // them.
+            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+                && matches!(method_name.as_str(), "encode" | "encode_utf8")
+                && args.is_empty()
+                && matches!(
+                    infer_expr_kind(receiver, locals, functions, table_indices, anon_map),
+                    LocalKind::String
+                )
+            {
+                let r_ty = compile_expr(
+                    receiver,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, r_ty, WasmType::I32);
+                // A `String` is immutable and a `Bytes` is not, so the payload is
+                // copied rather than shared.
+                func.instruction(&Instruction::I32Const(0));
+                func.instruction(&Instruction::I32Const(i32::MAX));
+                let (slice_idx, _, _) = functions["__aipo_bytes_slice"];
+                func.instruction(&Instruction::Call(slice_idx));
+                return Ok(WasmType::I32);
+            }
+
             // Canon spells a module operation both ways (`string.split(s, ",")`
             // and `s.split(",")`). Everything below implements the module form, so
             // a receiver call is rewritten to it before dispatch: the receiver
@@ -13706,6 +14011,12 @@ fn compile_expr(
                             call_depth,
                         )?;
                         coerce_type(func, r_ty, WasmType::I32);
+                        // `Bytes.decode` validates and copies: the VM hands back a
+                        // fresh `String`, so reusing the receiver's buffer would let a
+                        // later `write_u8` mutate text that was already decoded, and
+                        // invalid UTF-8 would trap instead of failing.
+                        let (decode_idx, _, _) = functions["__aipo_bytes_decode"];
+                        func.instruction(&Instruction::Call(decode_idx));
                         return Ok(WasmType::I32);
                     }
                     if (method_name == "read_u8"
@@ -15385,6 +15696,18 @@ fn compile_expr(
             // which branch runs.
             let l_result_ty = infer_expr_type(left, locals, functions, structs, table_indices)?;
             let r_result_ty = infer_expr_type(right, locals, functions, structs, table_indices)?;
+            let l_kind = infer_expr_kind(left, locals, functions, table_indices, anon_map);
+            let r_kind = infer_expr_kind(right, locals, functions, table_indices, anon_map);
+            // Two `i32` handles can still render differently (`Bytes` as
+            // `<bytes>`, a `String` as its payload), and `or_else` here keeps the
+            // left kind, so a fallback of the other handle would print wrong
+            // unless the backend refuses the program instead of guessing.
+            if ambiguous_i32_kinds(&l_kind, &r_kind) {
+                return Err(WasmCompileError::UnsupportedExpr {
+                    message: "`or_else` with operands of different types".into(),
+                    span: *span,
+                });
+            }
             // `or_else` is dynamically typed: canon lets `Int or_else String`
             // yield either. Wasm has one static type per expression, so a
             // heterogeneous fallback would need boxing.
@@ -15399,8 +15722,6 @@ fn compile_expr(
             let result_ty = if l_result_ty == r_result_ty {
                 l_result_ty
             } else {
-                let l_kind = infer_expr_kind(left, locals, functions, table_indices, anon_map);
-                let r_kind = infer_expr_kind(right, locals, functions, table_indices, anon_map);
                 match (
                     matches!(l_kind, LocalKind::Unknown),
                     matches!(r_kind, LocalKind::Unknown),

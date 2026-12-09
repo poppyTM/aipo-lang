@@ -3,6 +3,7 @@
 mod analysis;
 pub mod compiler;
 pub mod emitter;
+mod encoding;
 pub mod error;
 pub mod runner;
 mod runtime;

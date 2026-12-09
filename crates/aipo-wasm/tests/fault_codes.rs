@@ -342,6 +342,152 @@ io.println("after")
 }
 
 #[test]
+fn bytes_decode_reports_the_vm_invalid_utf8_wording() {
+    // A bad continuation byte reports how many bytes formed the invalid
+    // sequence and where it started, exactly as `std::str::Utf8Error` words it.
+    let source = r#"
+var b = Bytes(4)
+b.write_u8(0, 0x41)
+b.write_u8(1, 0xE2)
+b.write_u8(2, 0x82)
+b.write_u8(3, 0x41)
+io.println(b.decode())
+"#;
+    let error = run(source).expect_err("must fail");
+    assert!(error.contains("AIPO_RT_FAILURE_UNCAUGHT"), "{error}");
+    assert!(
+        error.contains("invalid utf-8: invalid utf-8 sequence of 2 bytes from index 1"),
+        "{error}"
+    );
+
+    // A sequence cut short by the end of the buffer has no invalid length to
+    // report; canon words that as an incomplete sequence.
+    let source = r#"
+var b = Bytes(3)
+b.write_u8(0, 0x41)
+b.write_u8(1, 0xE2)
+b.write_u8(2, 0x82)
+io.println(b.decode())
+"#;
+    let error = run(source).expect_err("must fail");
+    assert!(
+        error.contains("incomplete utf-8 byte sequence from index 1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn decoded_text_and_encoded_bytes_do_not_alias_their_source() {
+    // `Bytes` is mutable and by value: decoding copies, so a later write must
+    // not change text that was already decoded.
+    let source = r#"
+var b = Bytes(3)
+b.write_u8(0, 97)
+b.write_u8(1, 98)
+b.write_u8(2, 99)
+let s = b.decode()
+b.write_u8(0, 88)
+io.println(s)
+io.println(b)
+"#;
+    assert_eq!(run(source).expect("program runs"), "abc\n<bytes>\n");
+
+    // Encoding copies too: mutating the bytes must not change the source text.
+    let source = r#"
+let s = "abc"
+let b = s.encode()
+b.write_u8(0, 88)
+io.println(s)
+io.println(b)
+io.println(s.encode_utf8())
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "abc\n<bytes>\n<bytes>\n"
+    );
+}
+
+#[test]
+fn encoding_module_round_trips_and_recovers_from_bad_input() {
+    let source = r#"
+io.println(encoding.hex_encode("AB"))
+io.println(encoding.base64_encode("hello"))
+io.println(encoding.base64url_encode("hello"))
+io.println(encoding.utf8_decode(encoding.utf8_encode("oi")))
+io.println(encoding.hex_decode("4142"))
+io.println(encoding.base64_decode("aGVsbG8="))
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "4142\naGVsbG8=\naGVsbG8\noi\n<bytes>\n<bytes>\n"
+    );
+
+    // A decoder failure is recoverable, and a same-kind fallback supplies the
+    // bytes the primary could not.
+    let source = r#"
+let x = encoding.hex_decode("zz") or_else encoding.hex_decode("4142")
+io.println(x.decode())
+let y = encoding.base64_decode("a===") or_else encoding.base64_decode("aGk=")
+io.println(y.decode())
+"#;
+    assert_eq!(run(source).expect("or_else recovers"), "AB\nhi\n");
+
+    for (source, wording) in [
+        (
+            r#"io.println(encoding.hex_decode("abc"))"#,
+            "hex string must have an even number of characters",
+        ),
+        (
+            r#"io.println(encoding.hex_decode("zz"))"#,
+            "non-hexadecimal character",
+        ),
+        (
+            r#"io.println(encoding.base64_decode("a==="))"#,
+            "invalid base64 padding",
+        ),
+        (
+            r#"io.println(encoding.base64_decode("a!"))"#,
+            "invalid base64 character",
+        ),
+        (
+            r#"io.println(encoding.base64_decode("ab"))"#,
+            "invalid base64 bits",
+        ),
+    ] {
+        let error = run(source).expect_err("must fail");
+        assert!(
+            error.contains("AIPO_RT_FAILURE_UNCAUGHT"),
+            "{source}: {error}"
+        );
+        assert!(error.contains(wording), "{source}: {error}");
+    }
+
+    let source = r#"
+var b = Bytes(1)
+b.write_u8(0, 0xFF)
+io.println(encoding.utf8_decode(b))
+"#;
+    let error = run(source).expect_err("must fail");
+    assert!(error.contains("bytes are not valid UTF-8"), "{error}");
+}
+
+#[test]
+fn encoding_rejects_a_statically_wrong_argument() {
+    // `encoding.utf8_decode` insists on `Bytes`; a `String` is provably wrong.
+    let error = run(r#"io.println(encoding.utf8_decode("oi"))"#).expect_err("must fault");
+    assert!(error.contains("AIPO_RT_TYPE_MISMATCH"), "{error}");
+}
+
+#[test]
+fn or_else_between_bytes_and_string_is_refused() {
+    // The VM lets `Bytes or_else String` yield either handle at runtime. Wasm
+    // has no kind tag to tell them apart on print, so the backend refuses
+    // instead of printing the fallback as `<bytes>`.
+    let error = compile_error(r#"let x = encoding.hex_decode("zz") or_else "fallback""#);
+    assert!(error.contains("different types"), "{error}");
+}
+
+#[test]
 fn a_failure_in_a_captured_compound_assignment_stops_the_closure() {
     let source = r#"
 fn risky() -> Int {

@@ -1,7 +1,7 @@
 # Matriz de suporte por backend
 
 **Status:** evidência operacional, não certificação universal.
-**Data da medição:** 2026-12-08.
+**Data da medição:** 2026-12-09.
 **Fonte:** `aipo plan`, `aipo check --wasm`, `aipo run --engine=vm|reg`, `cargo test --workspace` e corpus `docs/conformance/`.
 
 ## Como ler
@@ -18,7 +18,7 @@
 | Stack VM | 36/36 | 0 | 36/36 | Referência de semântica |
 | RegVM | 36/36 | 0 | 36/36 | Closures e `fn` aninhado com captura compartilham uma célula por local capturado; `async`/`await`, combinadores e grupos rodam nativos |
 | JavaScript | 36/36 | 0 | 36/36 | Bundle ESM; requer Node com ESM. Módulos de host (`env`, `fs`, `sh`) são recusados na compilação com `AIPO_COMPILE_JS_UNSUPPORTED` |
-| WebAssembly | 36/36 | — | 36/36 | Cobre o corpus inteiro: closures com captura compartilhada (ABI uniforme `(i64..) -> i64`), módulo `string` completo (NFC, case folding, trim Unicode), `Dict` posicional, `time`, `encoding.hex_encode`, `await`/`task.spawn`/`task.all`/`race`/`timeout`/groups e contratos `T?`. Recusas que restarem continuam declaradas com `AIPO_COMPILE_WASM_UNSUPPORTED` e a receita `use --engine=vm` |
+| WebAssembly | 36/36 | — | 36/36 | Cobre o corpus inteiro: closures com captura compartilhada (ABI uniforme `(i64..) -> i64`), módulo `string` completo (NFC, case folding, trim Unicode), `Dict` posicional, `time`, `encoding` completo (base64/base64url/hex/utf8 com falhas recuperáveis), `Bytes.decode`/`String.encode`, `await`/`task.spawn`/`task.all`/`race`/`timeout`/groups e contratos `T?`. Recusas que restarem continuam declaradas com `AIPO_COMPILE_WASM_UNSUPPORTED` e a receita `use --engine=vm` |
 
 ## Exemplos executáveis
 
@@ -51,6 +51,7 @@ ambiente de closure.
 | falha não tratada ao fim do programa | `AIPO_RT_FAILURE_UNCAUGHT` | `__aipo_failure_status`/`__aipo_failure_msg` lidos depois de `__top_level__` |
 | divisão ou módulo por zero (`/`, `//`, `%`, inclusive `0.0 / 0.0`) | `AIPO_RT_DIV_ZERO` | código de pânico 8, guard sobre o divisor |
 | `math.sqrt` de número negativo | `AIPO_RT_FAILURE_UNCAUGHT` | falha recuperável nos globais 2/3; `or_else` a consome |
+| entrada inválida em `encoding.*`/`Bytes.decode` (UTF-8, base64, hex) | `AIPO_RT_FAILURE_UNCAUGHT` | falha recuperável nos globais 2/3 com a redação da VM; `or_else` a consome quando o fallback tem o mesmo tipo de handle |
 | combustível esgotado | `AIPO_RT_OVERFLOW` | trap nomeado no runner |
 
 O guard do código 6 é estático quando o par inteiro é conhecido na compilação. Como o backend
@@ -94,7 +95,7 @@ Divergências conhecidas fora do corpus, todas declaradas ou restritas:
 | `dict.get(k)` | devolve o valor ou `none` | recusa na compilação: o slot `i64` não separa `none` de um `0` guardado |
 | `same(a, b)` | identidade de referência | recusa na compilação: prelude não implementado no Wasm |
 | `xs.len` sem chamada | valor de método; imprime `<fn len>` | lê a contagem; guardar e chamar (`let f = xs.len; f()`) cai em trap — `xs.len()` funciona |
-| `or_else` com operandos de tipos diferentes | aceita; o fallback só roda em falha | recusa na compilação: um único tipo de resultado no slot |
+| `or_else` com operandos de tipos diferentes | aceita; o fallback só roda em falha | recusa na compilação: um único tipo de resultado no slot — inclusive `Bytes or_else String`, cujos handles `i32` imprimem diferente (`<bytes>` vs payload) |
 | mensagem de um trap ou de uma falha | texto específico da operação (`expected Int, Float, String, List, or Duration, found none and Int`; `math.clamp bounds are inverted: 3 > 0`) | mesmo código `AIPO_RT_*` e mesmo exit; o trap pode sair como `type mismatch` genérico e a falha do `clamp` sem os valores das bounds |
 
 Um `Int?` no Wasm usa `i64::MIN` como sentinela de `none`, porque `Int` é limitado a

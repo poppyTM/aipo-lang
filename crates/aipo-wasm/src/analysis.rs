@@ -641,6 +641,13 @@ pub(super) fn infer_expr_kind(
                 {
                     return LocalKind::String;
                 }
+                // `String.encode()` / `encode_utf8()` answer a `Bytes` handle, which
+                // prints as `<bytes>` rather than as the pointer it is stored as.
+                if matches!(rec_kind, LocalKind::String)
+                    && matches!(method_name.as_str(), "encode" | "encode_utf8")
+                {
+                    return LocalKind::Bytes;
+                }
                 if let LocalKind::List(element) = &rec_kind
                     && matches!(
                         method_name.as_str(),
@@ -756,7 +763,14 @@ pub(super) fn infer_expr_kind(
                     && functions.builtin_is_unshadowed(rec_name)
                 {
                     return match method_name.as_str() {
-                        "hex_encode" => LocalKind::String,
+                        // Encoders answer text, except `utf8_encode`, which answers the
+                        // bytes of that text.
+                        "base64_encode" | "base64url_encode" | "hex_encode" => LocalKind::String,
+                        "utf8_encode" => LocalKind::Bytes,
+                        // Decoders answer bytes, except `utf8_decode`, which answers
+                        // the text those bytes spell.
+                        "base64_decode" | "base64url_decode" | "hex_decode" => LocalKind::Bytes,
+                        "utf8_decode" => LocalKind::String,
                         _ => LocalKind::Unknown,
                     };
                 }
@@ -1048,16 +1062,14 @@ pub(super) fn infer_expr_type(
                     }
                 }
             }
-            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+            if let HirExpr::Dot(receiver, _, _) = &**callee
                 && let HirExpr::Identifier(module, _) = &**receiver
                 && !locals.contains_key(module)
                 && module == "encoding"
             {
-                // `encoding.hex_encode` produces a new `String` handle (an `i32`).
-                if method_name == "hex_encode" {
-                    return Ok(WasmType::I32);
-                }
-                return Ok(WasmType::I64);
+                // Every `encoding` helper answers a handle: a `String` or a `Bytes`,
+                // both of which are `i32` pointers.
+                return Ok(WasmType::I32);
             }
             if let HirExpr::Dot(receiver, method_name, _) = &**callee
                 && let HirExpr::Identifier(module, _) = &**receiver
