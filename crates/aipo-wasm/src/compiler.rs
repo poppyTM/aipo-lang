@@ -2030,6 +2030,41 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         "}",
         crate::random::INT_RANGE_MESSAGE,
         crate::random::CHOICE_EMPTY_MESSAGE,
+        crate::url::ERR_EMPTY,
+        crate::url::ERR_NO_SCHEME,
+        crate::url::ERR_EMPTY_SCHEME,
+        crate::url::ERR_SCHEME_START,
+        crate::url::ERR_SCHEME_CHAR,
+        crate::url::ERR_SPECIAL_PREFIX,
+        crate::url::ERR_SPECIAL_SUFFIX,
+        crate::url::ERR_IPV6,
+        crate::url::ERR_PORT_PREFIX,
+        crate::url::ERR_PORT_SUFFIX,
+        crate::url::ERR_NO_HOST,
+        "http",
+        "https",
+        "ws",
+        "wss",
+        "ftp",
+        "file",
+        "80",
+        "443",
+        "21",
+        "//",
+        "@",
+        "null",
+        ":",
+        "href",
+        "origin",
+        "protocol",
+        "username",
+        "password",
+        "host",
+        "hostname",
+        "port",
+        "pathname",
+        "search",
+        "hash",
         crate::encoding::INVALID_UTF8_PREFIX,
         crate::encoding::UTF8_SEQUENCE_PREFIX,
         crate::encoding::UTF8_SEQUENCE_SUFFIX,
@@ -3836,6 +3871,77 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
                 list_set_idx_c,
                 list_len_idx_c,
                 list_get_idx_c,
+            )
+        },
+    );
+
+    // `url.parse` helper plus its path normalizer.
+    let url_normalize_path_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_url_normalize_path",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || crate::url::build_url_normalize_path_function(alloc_func_idx),
+    );
+    let (str_eq_idx_u, _, _) = functions["__aipo_str_eq"];
+    let (str_case_idx_u, _, _) = functions["__aipo_str_case"];
+    let _url_parse_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_url_parse",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::url::build_url_parse_function(
+                bytes_slice_func_idx,
+                concat_idx,
+                str_case_idx_u,
+                str_eq_idx_u,
+                string_hash_idx_r,
+                dict_new_idx_c,
+                dict_set_idx_r,
+                url_normalize_path_idx,
+                failure_globals.status_idx,
+                failure_globals.message_idx,
+                encoding_str(""),
+                encoding_str(":"),
+                encoding_str("//"),
+                encoding_str("@"),
+                encoding_str("null"),
+                encoding_str("http"),
+                encoding_str("https"),
+                encoding_str("ws"),
+                encoding_str("wss"),
+                encoding_str("ftp"),
+                encoding_str("file"),
+                encoding_str("80"),
+                encoding_str("443"),
+                encoding_str("21"),
+                encoding_str(crate::url::ERR_EMPTY),
+                encoding_str(crate::url::ERR_NO_SCHEME),
+                encoding_str(crate::url::ERR_EMPTY_SCHEME),
+                encoding_str(crate::url::ERR_SCHEME_START),
+                encoding_str(crate::url::ERR_SCHEME_CHAR),
+                encoding_str(crate::url::ERR_SPECIAL_PREFIX),
+                encoding_str(crate::url::ERR_SPECIAL_SUFFIX),
+                encoding_str(crate::url::ERR_IPV6),
+                encoding_str(crate::url::ERR_PORT_PREFIX),
+                encoding_str(crate::url::ERR_PORT_SUFFIX),
+                encoding_str(crate::url::ERR_NO_HOST),
+                [
+                    encoding_str("href"),
+                    encoding_str("origin"),
+                    encoding_str("protocol"),
+                    encoding_str("username"),
+                    encoding_str("password"),
+                    encoding_str("host"),
+                    encoding_str("hostname"),
+                    encoding_str("port"),
+                    encoding_str("pathname"),
+                    encoding_str("search"),
+                    encoding_str("hash"),
+                ],
             )
         },
     );
@@ -13297,6 +13403,57 @@ fn compile_expr(
                 }
             }
 
+            // Case 0.46g: `url.parse(...)`.
+            if let HirExpr::Dot(base, method_name, _) = &**callee
+                && let HirExpr::Identifier(mod_name, _) = &**base
+                && mod_name == "url"
+                && !locals.contains_key(mod_name)
+            {
+                if method_name != "parse" {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: format!(
+                            "`url.{method_name}` is not implemented in the Wasm backend; \
+                             use --engine=vm"
+                        ),
+                        span: *span,
+                    });
+                }
+                if args.len() != 1 {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    func.instruction(&Instruction::I32Const(0));
+                    return Ok(WasmType::I32);
+                }
+                if statically_not_string(&infer_expr_kind(
+                    &args[0].value,
+                    locals,
+                    functions,
+                    table_indices,
+                    anon_map,
+                )) {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                }
+                let arg_ty = compile_expr(
+                    &args[0].value,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, arg_ty, WasmType::I32);
+                let (idx, _, _) = functions["__aipo_url_parse"];
+                func.instruction(&Instruction::Call(idx));
+                return Ok(WasmType::I32);
+            }
+
             // Case 0.47: `math.<fn>(...)` module calls.
             if let HirExpr::Dot(base, method_name, _) = &**callee
                 && let HirExpr::Identifier(mod_name, _) = &**base
@@ -17362,6 +17519,62 @@ fn compile_expr(
             }
         }
         HirExpr::Dot(receiver, field_name, span) => {
+            // Fields of the `url.parse` component dict read through the dict
+            // helpers, keyed by the field name.
+            if matches!(
+                field_name.as_str(),
+                "href"
+                    | "origin"
+                    | "protocol"
+                    | "username"
+                    | "password"
+                    | "host"
+                    | "hostname"
+                    | "port"
+                    | "pathname"
+                    | "search"
+                    | "hash"
+            ) && matches!(
+                infer_expr_kind(receiver, locals, functions, table_indices, anon_map),
+                LocalKind::Dict(ref k, ref v)
+                    if matches!(**k, LocalKind::String) && matches!(**v, LocalKind::String)
+            ) {
+                // Only the url dict reaches here: the semantic analyzer
+                // rejects member access on an ordinary Dict, so a
+                // Dict(String, String) receiver with a url field name is the
+                // parse result. Guard on the receiver being a parse call or a
+                // local bound to one by checking the kind chain is enough for
+                // the analyzer-approved programs.
+                let r_ty = compile_expr(
+                    receiver,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, r_ty, WasmType::I32);
+                func.instruction(&Instruction::I32Const(
+                    static_strings
+                        .get(field_name.as_str())
+                        .copied()
+                        .unwrap_or_default(),
+                ));
+                let (hash_idx, _, _) = functions["__aipo_string_hash"];
+                func.instruction(&Instruction::Call(hash_idx));
+                let (lookup_idx, _, _) = functions["__aipo_dict_lookup"];
+                func.instruction(&Instruction::Call(lookup_idx));
+                func.instruction(&Instruction::I32WrapI64);
+                return Ok(WasmType::I32);
+            }
             // `Rng.seed` / `Rng.step` read the backing dict entries.
             if matches!(field_name.as_str(), "seed" | "step")
                 && matches!(

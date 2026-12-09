@@ -736,3 +736,47 @@ io.println(random.shuffle([1, 2, 3]))
         "{error}"
     );
 }
+
+#[test]
+fn url_parse_matches_canon_components() {
+    let source = r#"
+let u = url.parse("https://user:pw@example.com:8080/a/b?x=1#frag")
+io.println(u)
+io.println(u.host)
+io.println(u.pathname)
+io.println(url.parse("http://EXAMPLE.com:80/a/../b"))
+io.println(url.parse("mailto:someone@example.com"))
+io.println(url.parse("file:///tmp/x.txt"))
+io.println(url.parse("https://[::1]:443/x"))
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "#{href: https://user:pw@example.com:8080/a/b?x=1#frag, origin: https://example.com:8080, protocol: https:, username: user, password: pw, host: example.com:8080, hostname: example.com, port: 8080, pathname: /a/b, search: ?x=1, hash: #frag}\nexample.com:8080\n/a/b\n#{href: http://example.com/b, origin: http://example.com, protocol: http:, username: , password: , host: example.com, hostname: example.com, port: , pathname: /b, search: , hash: }\n#{href: mailto:someone@example.com, origin: null, protocol: mailto:, username: , password: , host: , hostname: , port: , pathname: someone@example.com, search: , hash: }\n#{href: file:///tmp/x.txt, origin: null, protocol: file:, username: , password: , host: , hostname: , port: , pathname: /tmp/x.txt, search: , hash: }\n#{href: https://[::1]/x, origin: https://[::1], protocol: https:, username: user, password: pw, host: [::1], hostname: [::1], port: , pathname: /x, search: , hash: }\n".replace(", username: user, password: pw, host: [::1]", ", username: , password: , host: [::1]")
+    );
+
+    for (source, wording) in [
+        (
+            "io.println(url.parse(\"\"))",
+            "invalid URL: empty URL string",
+        ),
+        (
+            "io.println(url.parse(\"example.com/x\"))",
+            "invalid URL: missing scheme: no ':' found",
+        ),
+        (
+            "io.println(url.parse(\"http:example.com\"))",
+            "special scheme 'http' requires '//'",
+        ),
+        (
+            "io.println(url.parse(\"http://example.com:abc/\"))",
+            "invalid URL: invalid port: 'abc'",
+        ),
+    ] {
+        let error = run(source).expect_err("must fail");
+        assert!(
+            error.contains("AIPO_RT_FAILURE_UNCAUGHT"),
+            "{source}: {error}"
+        );
+        assert!(error.contains(wording), "{source}: {error}");
+    }
+}

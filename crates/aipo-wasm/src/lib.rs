@@ -13,6 +13,7 @@ mod runtime;
 pub mod types;
 mod unicode;
 mod unicode_tables;
+mod url;
 
 pub use compiler::compile_hir;
 pub use emitter::WasmEmitter;

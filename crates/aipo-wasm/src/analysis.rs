@@ -347,6 +347,25 @@ pub(super) fn infer_expr_kind(
             if owner == Some("Rng") && matches!(field.as_str(), "seed" | "step") {
                 return LocalKind::Int;
             }
+            // The `url.parse` component dict answers its String fields by name.
+            if matches!(&receiver_kind, LocalKind::Dict(k, v) if matches!(**k, LocalKind::String) && matches!(**v, LocalKind::String))
+                && matches!(
+                    field.as_str(),
+                    "href"
+                        | "origin"
+                        | "protocol"
+                        | "username"
+                        | "password"
+                        | "host"
+                        | "hostname"
+                        | "port"
+                        | "pathname"
+                        | "search"
+                        | "hash"
+                )
+            {
+                return LocalKind::String;
+            }
             // `dict.get` is refused: see `infer_expr_kind`'s note on the zero
             // sentinel making a stored `0` and an absent key indistinguishable.
             functions
@@ -912,6 +931,18 @@ pub(super) fn infer_expr_kind(
                         _ => LocalKind::Unknown,
                     };
                 }
+                // `url.parse` answers the component dict.
+                if let HirExpr::Identifier(rec_name, _) = &**receiver
+                    && rec_name == "url"
+                    && !locals.contains_key(rec_name)
+                    && functions.builtin_is_unshadowed(rec_name)
+                    && method_name == "parse"
+                {
+                    return LocalKind::Dict(
+                        Box::new(LocalKind::String),
+                        Box::new(LocalKind::String),
+                    );
+                }
                 // `math` helpers answer numbers; the integer-valued ones print as
                 // integers, which the representation alone cannot distinguish.
                 if let HirExpr::Identifier(rec_name, _) = &**receiver
@@ -1214,6 +1245,13 @@ pub(super) fn infer_expr_type(
                     }
                 }
                 return Ok(kind_wasm_type(unwrap(&value)));
+            }
+            if let HirExpr::Dot(receiver, _, _) = &**callee
+                && let HirExpr::Identifier(module, _) = &**receiver
+                && !locals.contains_key(module)
+                && module == "url"
+            {
+                return Ok(WasmType::I32);
             }
             if let HirExpr::Dot(receiver, method_name, _) = &**callee
                 && let HirExpr::Identifier(module, _) = &**receiver
