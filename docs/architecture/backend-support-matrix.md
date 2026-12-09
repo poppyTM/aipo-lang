@@ -96,7 +96,7 @@ Divergências conhecidas fora do corpus, todas declaradas ou restritas:
 | `same(a, b)` | identidade de referência | recusa na compilação: prelude não implementado no Wasm |
 | `xs.len` sem chamada | valor de método; imprime `<fn len>` | lê a contagem; guardar e chamar (`let f = xs.len; f()`) cai em trap — `xs.len()` funciona |
 | `or_else` com operandos de tipos diferentes | aceita; o fallback só roda em falha | recusa na compilação: um único tipo de resultado no slot — inclusive `Bytes or_else String`, cujos handles `i32` imprimem diferente (`<bytes>` vs payload) |
-| mensagem de um trap ou de uma falha | texto específico da operação (`expected Int, Float, String, List, or Duration, found none and Int`; `math.clamp bounds are inverted: 3 > 0`) | mesmo código `AIPO_RT_*` e mesmo exit; o trap pode sair como `type mismatch` genérico e a falha do `clamp` sem os valores das bounds |
+| mensagem de um trap | texto específico da operação (`expected Int, Float, String, List, or Duration, found none and Int`) | mesmo código `AIPO_RT_*` e mesmo exit; o trap sai como `type mismatch` genérico. As mensagens de falha recuperável (`math.clamp bounds are inverted: 3 > 0`) são montadas na compilação com os valores, como na VM |
 
 Um `Int?` no Wasm usa `i64::MIN` como sentinela de `none`, porque `Int` é limitado a
 ±(2^53−1) e `0` é um índice válido: `string.find("abc", "a")` responde `0`, e a ausência

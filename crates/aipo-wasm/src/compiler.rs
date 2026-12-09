@@ -1937,7 +1937,8 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         INT_PARSE_PREFIX,
         "\"",
         "..",
-        "math.clamp bounds are inverted",
+        "math.clamp bounds are inverted: ",
+        " > ",
         SQRT_NEGATIVE_MESSAGE,
         BYTE_RANGE_MESSAGE,
         INVARIANT_PREFIX,
@@ -11769,20 +11770,32 @@ fn compile_expr(
                         func.instruction(&Instruction::LocalGet(clamp_high));
                         func.instruction(&Instruction::F64Gt);
                         func.instruction(&Instruction::If(BlockType::Empty));
-                        let (prefix_ptr, quote_ptr) = (
-                            static_strings
-                                .get(INT_PARSE_PREFIX)
-                                .copied()
-                                .unwrap_or_default(),
-                            static_strings.get("\"").copied().unwrap_or_default(),
-                        );
-                        let _ = (prefix_ptr, quote_ptr);
+                        // Canon names both bounds (`... inverted: 3 > 0`), so the
+                        // message is assembled here rather than interned whole.
+                        let (concat_idx, _, _) = functions["__aipo_str_concat"];
+                        let (int_to_str_idx, _, _) = functions["__aipo_int_to_str"];
+                        let (float_to_str_idx, _, _) = functions["__aipo_float_to_str"];
+                        let msg_temp = locals[&format!("__i32_temp_{}", call_depth.min(7))].0;
                         func.instruction(&Instruction::I32Const(
                             static_strings
-                                .get("math.clamp bounds are inverted")
+                                .get("math.clamp bounds are inverted: ")
                                 .copied()
                                 .unwrap_or_default(),
                         ));
+                        emit_clamp_bound_str(func, clamp_low, int_to_str_idx, float_to_str_idx);
+                        func.instruction(&Instruction::Call(concat_idx));
+                        func.instruction(&Instruction::LocalSet(msg_temp));
+                        func.instruction(&Instruction::LocalGet(msg_temp));
+                        func.instruction(&Instruction::I32Const(
+                            static_strings.get(" > ").copied().unwrap_or_default(),
+                        ));
+                        func.instruction(&Instruction::Call(concat_idx));
+                        func.instruction(&Instruction::LocalSet(msg_temp));
+                        func.instruction(&Instruction::LocalGet(msg_temp));
+                        emit_clamp_bound_str(func, clamp_high, int_to_str_idx, float_to_str_idx);
+                        func.instruction(&Instruction::Call(concat_idx));
+                        func.instruction(&Instruction::LocalSet(msg_temp));
+                        func.instruction(&Instruction::LocalGet(msg_temp));
                         func.instruction(&Instruction::GlobalSet(
                             async_helpers.fail_globals.message_idx,
                         ));
@@ -16833,6 +16846,26 @@ fn coerce_to_bool(func: &mut Function, ty: WasmType) {
             func.instruction(&Instruction::F64Ne);
         }
     }
+}
+
+/// Pushes a rendering of the `f64` local `bound` for the `math.clamp` failure.
+///
+/// Canon formats the bounds with Rust's `f64` display, which prints an
+/// integral float as plain digits (`3`, not `3.0`); the integer path keeps that
+/// exact, and the float path covers the fractional case.
+fn emit_clamp_bound_str(func: &mut Function, bound: u32, int_idx: u32, float_idx: u32) {
+    func.instruction(&Instruction::LocalGet(bound));
+    func.instruction(&Instruction::LocalGet(bound));
+    func.instruction(&Instruction::F64Trunc);
+    func.instruction(&Instruction::F64Eq);
+    func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+    func.instruction(&Instruction::LocalGet(bound));
+    func.instruction(&Instruction::I64TruncF64S);
+    func.instruction(&Instruction::Call(int_idx));
+    func.instruction(&Instruction::Else);
+    func.instruction(&Instruction::LocalGet(bound));
+    func.instruction(&Instruction::Call(float_idx));
+    func.instruction(&Instruction::End);
 }
 
 /// Coerces a value on top of the Wasm stack from `from` type to `to` type.

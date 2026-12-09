@@ -250,6 +250,43 @@ fn pending_failure_is_reported_after_the_program_ends() {
     // program's value; the runner still has to report it.
     let error = run(r#"io.println(math.clamp(5, 3, 0))"#).expect_err("must fault");
     assert!(error.contains("AIPO_RT_FAILURE_UNCAUGHT"), "{error}");
+    assert!(
+        error.contains("math.clamp bounds are inverted: 3 > 0"),
+        "{error}"
+    );
+
+    let error = run(r#"io.println(math.clamp(5.0, 3.5, 0.5))"#).expect_err("must fault");
+    assert!(
+        error.contains("math.clamp bounds are inverted: 3.5 > 0.5"),
+        "{error}"
+    );
+
+    let error = run(r#"io.println(math.clamp(1.5, -2.5, -5.0))"#).expect_err("must fault");
+    assert!(
+        error.contains("math.clamp bounds are inverted: -2.5 > -5"),
+        "{error}"
+    );
+}
+
+#[test]
+fn negative_floats_render_their_fraction_digits() {
+    // Binding the text first forces the float-to-string helper; printing the
+    // conversion directly takes a host shortcut that hid the broken sign and
+    // fraction handling for negative values.
+    let source = r#"
+let a = String(-2.5)
+io.println(a)
+let b = String(-0.5)
+io.println(b)
+let c = String(-0.0)
+io.println(c)
+let d = String(-12.75)
+io.println(d)
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "-2.5\n-0.5\n-0.0\n-12.75\n"
+    );
 }
 
 #[test]

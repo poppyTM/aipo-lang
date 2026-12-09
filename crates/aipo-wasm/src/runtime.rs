@@ -4097,13 +4097,35 @@ pub(super) fn build_float_to_str_function(
     func.instruction(&Instruction::Call(int_to_str_idx));
     func.instruction(&Instruction::LocalSet(OUT));
 
-    // int_part = trunc(value); frac = value - int_part (non-negative for our use).
+    // A negative value in (-1, 0) truncates to 0, whose text has no sign; canon
+    // still prints one (`-0.5`, `-0.0`), so prepend it here. The sign bit test
+    // also catches negative zero, which compares equal to positive zero.
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::I64ReinterpretF64);
+    func.instruction(&Instruction::I64Const(63));
+    func.instruction(&Instruction::I64ShrS);
+    func.instruction(&Instruction::I32WrapI64);
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::F64Trunc);
+    func.instruction(&Instruction::F64Const(0.0.into()));
+    func.instruction(&Instruction::F64Eq);
+    func.instruction(&Instruction::I32And);
+    func.instruction(&Instruction::If(BlockType::Empty));
+    one_char_string(&mut func, alloc_func_idx, HANDLE, b'-');
+    func.instruction(&Instruction::LocalGet(OUT));
+    func.instruction(&Instruction::Call(str_concat_idx));
+    func.instruction(&Instruction::LocalSet(OUT));
+    func.instruction(&Instruction::End);
+
+    // int_part = trunc(value); frac = |value - int_part|, so the digit loop
+    // below only ever sees a fraction in [0, 1).
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::F64Trunc);
     func.instruction(&Instruction::LocalSet(INT_PART));
     func.instruction(&Instruction::LocalGet(0));
     func.instruction(&Instruction::LocalGet(INT_PART));
     func.instruction(&Instruction::F64Sub);
+    func.instruction(&Instruction::F64Abs);
     func.instruction(&Instruction::LocalSet(FRAC));
 
     // Append '.'.
