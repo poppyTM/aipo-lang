@@ -630,3 +630,109 @@ io.println(binary.slice(b, -3, 99))
     let source = "let b = Bytes(10)\nio.println(binary.write_varint(b, 0, -1) or_else 0)";
     assert_eq!(run(source).expect("or_else recovers"), "0\n");
 }
+
+#[test]
+fn dict_get_distinguishes_none_from_a_stored_zero() {
+    let source = r#"
+let d = {"a": 0, "b": 5}
+io.println(d.get("a"))
+io.println(d.get("zz"))
+io.println(d.get("b") or_else 9)
+io.println(some(d.get("a")))
+io.println(some(d.get("zz")))
+let x = d.get("zz")
+io.println(x)
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "0\nnone\n5\ntrue\nfalse\nnone\n"
+    );
+
+    // An absent Float also answers `none`. `or_else` does not substitute it:
+    // canon substitutes on failure only, and `none` is a successful value.
+    let source = r#"
+let d = {"f": 2.5}
+io.println(d.get("f"))
+io.println(d.get("zz"))
+let w = d.get("zz")
+io.println(w or_else 9.5)
+"#;
+    assert_eq!(run(source).expect("program runs"), "2.5\nnone\nnone\n");
+
+    // Operating on the absent value faults like operating on `none`.
+    let error = run("let d = {\"a\": 1}\nio.println(d.get(\"zz\") + 1)").expect_err("must fault");
+    assert!(error.contains("AIPO_RT_TYPE_MISMATCH"), "{error}");
+}
+
+#[test]
+fn prelude_copy_same_and_some_match_canon() {
+    let source = r#"
+let xs = [1, 2, 3]
+let ys = copy(xs)
+ys.add(4)
+io.println(xs)
+io.println(ys)
+io.println(same(xs, xs))
+io.println(same(xs, ys))
+io.println(same("a", "a"))
+io.println(same(1, 1))
+io.println(same(1.5, 1.5))
+io.println(some(0))
+io.println(some(none))
+let d = {"a": 1}
+let e = copy(d)
+e["b"] = 2
+io.println(d)
+io.println(e)
+let b = Bytes(2)
+b.write_u8(0, 65)
+let c = copy(b)
+c.write_u8(0, 66)
+io.println(b.read_u8(0))
+io.println(c.read_u8(0))
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "[1, 2, 3]\n[1, 2, 3, 4]\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\nfalse\n#{a: 1}\n#{a: 1, b: 2}\n65\n66\n"
+    );
+}
+
+#[test]
+fn random_sequences_match_the_vm_splitmix64() {
+    let source = r#"
+let r = random.create(42)
+io.println(r)
+io.println(r.seed)
+io.println(r.int(1, 100))
+io.println(r.step)
+io.println(r.float())
+io.println(r.bool())
+io.println(r.choice(["a", "b", "c"]))
+io.println(r.shuffle([1, 2, 3, 4]))
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "Rng{seed: 42, step: 0}\n42\n63\n1\n0.7415648787718233\ntrue\na\n[3, 4, 2, 1]\n"
+    );
+
+    let source = r#"
+random.seed(7)
+io.println(random.int(1, 6))
+io.println(random.float())
+io.println(random.bool())
+io.println(random.choice([10, 20, 30]))
+io.println(random.shuffle([1, 2, 3]))
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "5\n0.3898297483912715\nfalse\n10\n[2, 3, 1]\n"
+    );
+
+    let error = run("io.println(random.int(5, 1))").expect_err("must fail");
+    assert!(error.contains("random.int: min must be <= max"), "{error}");
+    let error = run("io.println(random.choice([]))").expect_err("must fail");
+    assert!(
+        error.contains("random.choice: cannot choose from empty list"),
+        "{error}"
+    );
+}

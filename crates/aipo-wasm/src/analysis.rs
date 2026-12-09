@@ -344,6 +344,9 @@ pub(super) fn infer_expr_kind(
                 LocalKind::Struct(name) => Some(name.as_str()),
                 _ => None,
             };
+            if owner == Some("Rng") && matches!(field.as_str(), "seed" | "step") {
+                return LocalKind::Int;
+            }
             // `dict.get` is refused: see `infer_expr_kind`'s note on the zero
             // sentinel making a stored `0` and an absent key indistinguishable.
             functions
@@ -575,6 +578,23 @@ pub(super) fn infer_expr_kind(
                 {
                     return LocalKind::Bytes;
                 }
+                // Prelude: `copy` answers its argument's kind, `same`/`some`
+                // answer Bool. A user function of the same name shadows them.
+                if !locals.contains_key(name) && functions.builtin_is_unshadowed(name) {
+                    match name.as_str() {
+                        "copy" if args.len() == 1 => {
+                            return infer_expr_kind(
+                                &args[0].value,
+                                locals,
+                                functions,
+                                table_indices,
+                                anon_map,
+                            );
+                        }
+                        "same" | "some" => return LocalKind::Bool,
+                        _ => {}
+                    }
+                }
             }
             if let HirExpr::Dot(receiver, method_name, _) = &**callee {
                 // `group.wait()` joins the group's tasks in spawn order, so it answers
@@ -712,11 +732,19 @@ pub(super) fn infer_expr_kind(
                 if method_name == "find" {
                     return LocalKind::Nullable(Box::new(LocalKind::Int));
                 }
-                // `dict.get(key)` is the optional read. The backend stores `none`
-                // as the zero sentinel, so `d.get("a")` with `a = 0` and a missing
-                // key are indistinguishable; printing either as `none` would be a
-                // lie for the other. The call is refused at the receiver site
-                // instead (see the `get` arm in the compiler).
+                // `dict.get(key)` is the optional read: the value kind wrapped
+                // in `Nullable`, whose sentinel the compiler guards and prints
+                // as `none`. An unknown value kind cannot pick a sentinel, so
+                // the call stays refused at the receiver site (see compiler).
+                if method_name == "get"
+                    && let LocalKind::Dict(_, value) = &rec_kind
+                {
+                    return if matches!(**value, LocalKind::Unknown) {
+                        LocalKind::Unknown
+                    } else {
+                        LocalKind::Nullable(value.clone())
+                    };
+                }
                 if method_name == "split" {
                     return LocalKind::List(Box::new(LocalKind::String));
                 }
@@ -739,6 +767,31 @@ pub(super) fn infer_expr_kind(
                         _ => LocalKind::Unknown,
                     };
                     return LocalKind::List(Box::new(element));
+                }
+                // Methods on an `Rng` handle (the dict-backed struct kind
+                // `random.create` answers) mirror the module functions.
+                if matches!(&rec_kind, LocalKind::Struct(name) if name == "Rng") {
+                    let list_element = |idx: usize| match args.get(idx) {
+                        Some(arg) => match infer_expr_kind(
+                            &arg.value,
+                            locals,
+                            functions,
+                            table_indices,
+                            anon_map,
+                        ) {
+                            LocalKind::List(element) => (*element).clone(),
+                            _ => LocalKind::Unknown,
+                        },
+                        None => LocalKind::Unknown,
+                    };
+                    return match method_name.as_str() {
+                        "int" => LocalKind::Int,
+                        "float" => LocalKind::Float,
+                        "bool" => LocalKind::Bool,
+                        "choice" => list_element(0),
+                        "shuffle" => LocalKind::List(Box::new(list_element(0))),
+                        _ => LocalKind::Unknown,
+                    };
                 }
                 if let HirExpr::Identifier(rec_name, _) = &**receiver
                     && rec_name == "task"
@@ -825,6 +878,37 @@ pub(super) fn infer_expr_kind(
                         "write_varint" => LocalKind::Int,
                         name if name.starts_with("read_") => LocalKind::Int,
                         name if name.starts_with("write_") => LocalKind::None,
+                        _ => LocalKind::Unknown,
+                    };
+                }
+                // `random` answers per canon: `create` builds the Rng handle,
+                // `choice`/`shuffle` carry the list's element kind.
+                if let HirExpr::Identifier(rec_name, _) = &**receiver
+                    && rec_name == "random"
+                    && !locals.contains_key(rec_name)
+                    && functions.builtin_is_unshadowed(rec_name)
+                {
+                    let list_element = |idx: usize| match args.get(idx) {
+                        Some(arg) => match infer_expr_kind(
+                            &arg.value,
+                            locals,
+                            functions,
+                            table_indices,
+                            anon_map,
+                        ) {
+                            LocalKind::List(element) => (*element).clone(),
+                            _ => LocalKind::Unknown,
+                        },
+                        None => LocalKind::Unknown,
+                    };
+                    return match method_name.as_str() {
+                        "create" => LocalKind::Struct("Rng".to_string()),
+                        "seed" => LocalKind::None,
+                        "int" => LocalKind::Int,
+                        "float" => LocalKind::Float,
+                        "bool" => LocalKind::Bool,
+                        "choice" => list_element(0),
+                        "shuffle" => LocalKind::List(Box::new(list_element(0))),
                         _ => LocalKind::Unknown,
                     };
                 }
@@ -1116,7 +1200,77 @@ pub(super) fn infer_expr_type(
                     }
                 }
             }
-            if let HirExpr::Dot(receiver, _, _) = &**callee
+            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+                && method_name == "get"
+                && let LocalKind::Dict(_, value) =
+                    infer_expr_kind(receiver, locals, functions, table_indices, &HashMap::new())
+            {
+                // The optional read answers the stored value's own type; the
+                // sentinel travels in the same representation.
+                fn unwrap(kind: &LocalKind) -> &LocalKind {
+                    match kind {
+                        LocalKind::Nullable(inner) | LocalKind::Cell(_, inner) => unwrap(inner),
+                        other => other,
+                    }
+                }
+                return Ok(kind_wasm_type(unwrap(&value)));
+            }
+            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+                && let HirExpr::Identifier(module, _) = &**receiver
+                && !locals.contains_key(module)
+                && module == "random"
+            {
+                return Ok(match method_name.as_str() {
+                    "create" | "bool" | "shuffle" => WasmType::I32,
+                    "float" => WasmType::F64,
+                    "choice" => match args.first() {
+                        Some(arg) => match infer_expr_kind(
+                            &arg.value,
+                            locals,
+                            functions,
+                            table_indices,
+                            &HashMap::new(),
+                        ) {
+                            LocalKind::List(element) => kind_wasm_type(&element),
+                            _ => WasmType::I64,
+                        },
+                        None => WasmType::I64,
+                    },
+                    _ => WasmType::I64,
+                });
+            }
+            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+                && matches!(
+                    infer_expr_kind(
+                        receiver,
+                        locals,
+                        functions,
+                        table_indices,
+                        &HashMap::new()
+                    ),
+                    LocalKind::Struct(name) if name == "Rng"
+                )
+            {
+                return Ok(match method_name.as_str() {
+                    "float" => WasmType::F64,
+                    "bool" | "shuffle" => WasmType::I32,
+                    "choice" => match args.first() {
+                        Some(arg) => match infer_expr_kind(
+                            &arg.value,
+                            locals,
+                            functions,
+                            table_indices,
+                            &HashMap::new(),
+                        ) {
+                            LocalKind::List(element) => kind_wasm_type(&element),
+                            _ => WasmType::I64,
+                        },
+                        None => WasmType::I64,
+                    },
+                    _ => WasmType::I64,
+                });
+            }
+            if let HirExpr::Dot(receiver, _method_name, _) = &**callee
                 && let HirExpr::Identifier(module, _) = &**receiver
                 && !locals.contains_key(module)
                 && module == "encoding"
@@ -1166,6 +1320,21 @@ pub(super) fn infer_expr_type(
             if let HirExpr::Identifier(func_name, _) = &**callee {
                 if func_name == "String" || func_name == "Bytes" {
                     return Ok(WasmType::I32);
+                }
+                if !locals.contains_key(func_name) && functions.builtin_is_unshadowed(func_name) {
+                    match func_name.as_str() {
+                        "same" | "some" => return Ok(WasmType::I32),
+                        "copy" if args.len() == 1 => {
+                            return infer_expr_type(
+                                &args[0].value,
+                                locals,
+                                functions,
+                                structs,
+                                table_indices,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 if let Some((_, _, fn_type)) = functions.get(func_name)
                     && let Some(&ret) = fn_type.results.first()
@@ -2251,6 +2420,9 @@ pub(super) fn collect_expr_strings(
 /// is an `i32` handle, while `Int`, `Float` and `Bool` are scalars.
 pub(super) fn kind_wasm_type(kind: &LocalKind) -> WasmType {
     match kind {
+        // A nullable travels in its inner type's representation (the sentinel
+        // shares it), and a captured cell reads as its inner value.
+        LocalKind::Nullable(inner) | LocalKind::Cell(_, inner) => kind_wasm_type(inner),
         LocalKind::Float => WasmType::F64,
         LocalKind::Bool => WasmType::I32,
         LocalKind::Int => WasmType::I64,

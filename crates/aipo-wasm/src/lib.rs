@@ -7,6 +7,7 @@ pub mod emitter;
 mod encoding;
 pub mod error;
 mod path;
+mod random;
 pub mod runner;
 mod runtime;
 pub mod types;

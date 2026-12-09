@@ -297,6 +297,30 @@ fn emit_none_guard(
             func.instruction(&Instruction::End);
             func.instruction(&Instruction::LocalGet(slot));
         }
+        (LocalKind::Float, WasmType::F64) => {
+            let slot = locals[&format!("__f64_temp_{}", call_depth.min(7))].0;
+            func.instruction(&Instruction::LocalSet(slot));
+            func.instruction(&Instruction::LocalGet(slot));
+            func.instruction(&Instruction::I64ReinterpretF64);
+            func.instruction(&Instruction::I64Const(crate::runtime::FLOAT_NONE_BITS));
+            func.instruction(&Instruction::I64Eq);
+            func.instruction(&Instruction::If(BlockType::Empty));
+            crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::LocalGet(slot));
+        }
+        (LocalKind::Bool, WasmType::I32) => {
+            // A Bool handle is 0 or 1, so 2 is free to mean `none`.
+            let slot = locals[&format!("__i32_temp_{}", call_depth.min(7))].0;
+            func.instruction(&Instruction::LocalSet(slot));
+            func.instruction(&Instruction::LocalGet(slot));
+            func.instruction(&Instruction::I32Const(2));
+            func.instruction(&Instruction::I32Eq);
+            func.instruction(&Instruction::If(BlockType::Empty));
+            crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+            func.instruction(&Instruction::End);
+            func.instruction(&Instruction::LocalGet(slot));
+        }
         _ => {}
     }
 }
@@ -1504,6 +1528,9 @@ struct AsyncHelpers {
     /// creation site. The pointer rides a module global saved and restored around
     /// each indirect call.
     env_global: u32,
+    /// Default-generator globals for `random.seed` and friends.
+    rng_seed: u32,
+    rng_step: u32,
 }
 
 /// Globals of the provisional-mutation journal.
@@ -1996,6 +2023,13 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         " out of range for i32",
         " out of range for u32",
         " must be non-negative for u64",
+        "seed",
+        "step",
+        crate::random::RNG_PRINT_PREFIX,
+        crate::random::RNG_PRINT_MID,
+        "}",
+        crate::random::INT_RANGE_MESSAGE,
+        crate::random::CHOICE_EMPTY_MESSAGE,
         crate::encoding::INVALID_UTF8_PREFIX,
         crate::encoding::UTF8_SEQUENCE_PREFIX,
         crate::encoding::UTF8_SEQUENCE_SUFFIX,
@@ -2113,6 +2147,27 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         &ConstExpr::i32_const(0),
     );
     emitter.export_global("__aipo_panic_code", panic_global_idx);
+
+    // Default-generator state for `random.seed`/`random.int`/…: the pair the
+    // VM keeps in its process-wide SplitMix64 state.
+    let rng_seed_idx = emitter.add_global(
+        GlobalType {
+            val_type: ValType::I64,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i64_const(0),
+    );
+    emitter.export_global("__aipo_rng_seed", rng_seed_idx);
+    let rng_step_idx = emitter.add_global(
+        GlobalType {
+            val_type: ValType::I64,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i64_const(0),
+    );
+    emitter.export_global("__aipo_rng_step", rng_step_idx);
 
     // Optional Host I/O Imports (Milestone 6 / ADP-013)
     let has_io = scan_program_for_io(program);
@@ -3638,6 +3693,153 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         || crate::binary::build_binary_slice_function(bytes_slice_func_idx),
     );
 
+    // Shallow-copy helpers for the prelude `copy` native.
+    let (list_new_idx_c, _, _) = functions["__aipo_list_new"];
+    let (list_set_idx_c, _, _) = functions["__aipo_list_set"];
+    let (list_len_idx_c, _, _) = functions["__aipo_list_len"];
+    let (list_get_idx_c, _, _) = functions["__aipo_list_get"];
+    let (dict_new_idx_c, _, _) = functions["__aipo_dict_new"];
+    let _list_clone_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_list_clone",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || {
+            build_list_clone_function(
+                list_new_idx_c,
+                list_set_idx_c,
+                list_len_idx_c,
+                list_get_idx_c,
+            )
+        },
+    );
+    let _dict_clone_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_dict_clone",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || build_dict_clone_function(dict_new_idx_c),
+    );
+
+    // `random` helpers over the Rng dict representation and the default
+    // generator globals.
+    let (dict_lookup_idx_r, _, _) = functions["__aipo_dict_lookup"];
+    let (dict_set_idx_r, _, _) = functions["__aipo_dict_set"];
+    let (string_hash_idx_r, _, _) = functions["__aipo_string_hash"];
+    let splitmix_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_splitmix64",
+        &[WasmType::I64, WasmType::I64],
+        &[WasmType::I64],
+        crate::random::build_splitmix64_function,
+    );
+    let rng_next_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_rng_next",
+        &[WasmType::I32],
+        &[WasmType::I64],
+        || {
+            crate::random::build_rng_next_function(
+                splitmix_idx,
+                dict_lookup_idx_r,
+                dict_set_idx_r,
+                string_hash_idx_r,
+                encoding_str("seed"),
+                encoding_str("step"),
+            )
+        },
+    );
+    let rng_next_default_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_rng_next_default",
+        &[WasmType::I32],
+        &[WasmType::I64],
+        || crate::random::build_rng_next_default_function(splitmix_idx, rng_seed_idx, rng_step_idx),
+    );
+    let _rng_create_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_rng_create",
+        &[WasmType::I64],
+        &[WasmType::I32],
+        || {
+            crate::random::build_rng_create_function(
+                dict_new_idx_c,
+                dict_set_idx_r,
+                string_hash_idx_r,
+                encoding_str("seed"),
+                encoding_str("step"),
+            )
+        },
+    );
+    let _rng_int_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_rng_int",
+        &[WasmType::I64, WasmType::I64, WasmType::I64],
+        &[WasmType::I64],
+        || {
+            crate::random::build_rng_int_function(
+                failure_globals.status_idx,
+                failure_globals.message_idx,
+                encoding_str(crate::random::INT_RANGE_MESSAGE),
+            )
+        },
+    );
+    let _rng_choice_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_rng_choice",
+        &[WasmType::I64, WasmType::I32],
+        &[WasmType::I64],
+        || {
+            crate::random::build_rng_choice_function(
+                failure_globals.status_idx,
+                failure_globals.message_idx,
+                encoding_str(crate::random::CHOICE_EMPTY_MESSAGE),
+                list_len_idx_c,
+                list_get_idx_c,
+            )
+        },
+    );
+    let _rng_shuffle_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_rng_shuffle",
+        &[WasmType::I32, WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::random::build_rng_shuffle_function(
+                rng_next_idx,
+                list_new_idx_c,
+                list_set_idx_c,
+                list_len_idx_c,
+                list_get_idx_c,
+            )
+        },
+    );
+    let _rng_shuffle_default_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_rng_shuffle_default",
+        &[WasmType::I32, WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::random::build_rng_shuffle_function(
+                rng_next_default_idx,
+                list_new_idx_c,
+                list_set_idx_c,
+                list_len_idx_c,
+                list_get_idx_c,
+            )
+        },
+    );
+
     let async_helpers = AsyncHelpers {
         task_create_idx: task_create_func_idx,
         await_idx: await_func_idx,
@@ -3660,6 +3862,8 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         suppress_boundary: false,
         constructing_type: false,
         env_global,
+        rng_seed: rng_seed_idx,
+        rng_step: rng_step_idx,
     };
 
     // Defaults are applied here, at the call site: the callee's own runtime
@@ -9681,6 +9885,45 @@ fn compile_print_arg(
                     func.instruction(&Instruction::I32WrapI64);
                     func.instruction(&Instruction::Call(io.print_bool_idx));
                 }
+                LocalKind::Float => {
+                    func.instruction(&Instruction::F64ReinterpretI64);
+                    func.instruction(&Instruction::Call(io.print_float_idx));
+                }
+                LocalKind::Bytes => {
+                    func.instruction(&Instruction::Drop);
+                    func.instruction(&Instruction::I32Const(
+                        static_strings.get("<bytes>").copied().unwrap_or_default(),
+                    ));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                }
+                LocalKind::List(element) => {
+                    func.instruction(&Instruction::I32WrapI64);
+                    compile_print_list(
+                        func,
+                        WasmType::I32,
+                        element,
+                        locals,
+                        static_strings,
+                        functions,
+                        async_helpers,
+                        call_depth,
+                        io,
+                    )?;
+                }
+                LocalKind::Dict(_, value) => {
+                    func.instruction(&Instruction::I32WrapI64);
+                    compile_print_dict(
+                        func,
+                        WasmType::I32,
+                        value,
+                        locals,
+                        static_strings,
+                        functions,
+                        async_helpers,
+                        call_depth,
+                        io,
+                    )?;
+                }
                 _ => {
                     func.instruction(&Instruction::Call(io.print_int_idx));
                 }
@@ -9837,12 +10080,171 @@ fn compile_print_arg(
                     func.instruction(&Instruction::Call(io.print_int_idx));
                     func.instruction(&Instruction::End);
                 }
+                LocalKind::Nullable(inner) if matches!(inner.as_ref(), LocalKind::Float) => {
+                    let none_ptr = static_strings.get("none").copied().unwrap_or_default();
+                    let staged = locals[&format!("__f64_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::LocalSet(staged));
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::I64ReinterpretF64);
+                    func.instruction(&Instruction::I64Const(crate::runtime::FLOAT_NONE_BITS));
+                    func.instruction(&Instruction::I64Eq);
+                    func.instruction(&Instruction::If(BlockType::Empty));
+                    func.instruction(&Instruction::I32Const(none_ptr));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    func.instruction(&Instruction::Else);
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::Call(io.print_float_idx));
+                    func.instruction(&Instruction::End);
+                }
+                LocalKind::Nullable(inner) if matches!(inner.as_ref(), LocalKind::Bool) => {
+                    let none_ptr = static_strings.get("none").copied().unwrap_or_default();
+                    let staged = locals[&format!("__i32_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::LocalSet(staged));
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::I32Const(2));
+                    func.instruction(&Instruction::I32Eq);
+                    func.instruction(&Instruction::If(BlockType::Empty));
+                    func.instruction(&Instruction::I32Const(none_ptr));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    func.instruction(&Instruction::Else);
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::Call(io.print_bool_idx));
+                    func.instruction(&Instruction::End);
+                }
+                LocalKind::Nullable(inner) if matches!(inner.as_ref(), LocalKind::String) => {
+                    let none_ptr = static_strings.get("none").copied().unwrap_or_default();
+                    let staged = locals[&format!("__i32_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::LocalSet(staged));
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::I32Eqz);
+                    func.instruction(&Instruction::If(BlockType::Empty));
+                    func.instruction(&Instruction::I32Const(none_ptr));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    func.instruction(&Instruction::Else);
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    func.instruction(&Instruction::End);
+                }
+                LocalKind::Nullable(inner) if matches!(inner.as_ref(), LocalKind::Bytes) => {
+                    let none_ptr = static_strings.get("none").copied().unwrap_or_default();
+                    let bytes_ptr = static_strings.get("<bytes>").copied().unwrap_or_default();
+                    let staged = locals[&format!("__i32_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::LocalSet(staged));
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::I32Eqz);
+                    func.instruction(&Instruction::If(BlockType::Empty));
+                    func.instruction(&Instruction::I32Const(none_ptr));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    func.instruction(&Instruction::Else);
+                    func.instruction(&Instruction::I32Const(bytes_ptr));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    func.instruction(&Instruction::End);
+                }
+                LocalKind::Nullable(inner) if matches!(inner.as_ref(), LocalKind::List(_)) => {
+                    let LocalKind::List(element) = inner.as_ref() else {
+                        unreachable!("guard checked the inner kind")
+                    };
+                    let none_ptr = static_strings.get("none").copied().unwrap_or_default();
+                    let staged = locals[&format!("__i64_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::I64ExtendI32U);
+                    func.instruction(&Instruction::LocalSet(staged));
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::I64Const(0));
+                    func.instruction(&Instruction::I64Eq);
+                    func.instruction(&Instruction::If(BlockType::Empty));
+                    func.instruction(&Instruction::I32Const(none_ptr));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    func.instruction(&Instruction::Else);
+                    func.instruction(&Instruction::LocalGet(staged));
+                    compile_print_list(
+                        func,
+                        WasmType::I64,
+                        element,
+                        locals,
+                        static_strings,
+                        functions,
+                        async_helpers,
+                        call_depth,
+                        io,
+                    )?;
+                    func.instruction(&Instruction::End);
+                }
+                LocalKind::Nullable(inner) if matches!(inner.as_ref(), LocalKind::Dict(..)) => {
+                    let LocalKind::Dict(_, value) = inner.as_ref() else {
+                        unreachable!("guard checked the inner kind")
+                    };
+                    let none_ptr = static_strings.get("none").copied().unwrap_or_default();
+                    let staged = locals[&format!("__i64_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::I64ExtendI32U);
+                    func.instruction(&Instruction::LocalSet(staged));
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::I64Const(0));
+                    func.instruction(&Instruction::I64Eq);
+                    func.instruction(&Instruction::If(BlockType::Empty));
+                    func.instruction(&Instruction::I32Const(none_ptr));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    func.instruction(&Instruction::Else);
+                    func.instruction(&Instruction::LocalGet(staged));
+                    compile_print_dict(
+                        func,
+                        WasmType::I64,
+                        value,
+                        locals,
+                        static_strings,
+                        functions,
+                        async_helpers,
+                        call_depth,
+                        io,
+                    )?;
+                    func.instruction(&Instruction::End);
+                }
                 LocalKind::None => {
                     // `none` renders as the literal word, not as the sentinel the
                     // backend uses internally.
                     let none_ptr = static_strings.get("none").copied().unwrap_or_default();
                     func.instruction(&Instruction::Drop);
                     func.instruction(&Instruction::I32Const(none_ptr));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                }
+                LocalKind::Struct(name) if name == "Rng" => {
+                    // Canon renders the generator as `Rng{seed: …, step: …}`;
+                    // the handle is the backing dict, so both fields read back
+                    // through the dict helpers.
+                    let staged = locals[&format!("__i32_temp_{}", call_depth.min(7))].0;
+                    func.instruction(&Instruction::LocalSet(staged));
+                    let (hash_idx, _, _) = functions["__aipo_string_hash"];
+                    let (lookup_idx, _, _) = functions["__aipo_dict_lookup"];
+                    func.instruction(&Instruction::I32Const(
+                        static_strings
+                            .get(crate::random::RNG_PRINT_PREFIX)
+                            .copied()
+                            .unwrap_or_default(),
+                    ));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::I32Const(
+                        static_strings.get("seed").copied().unwrap_or_default(),
+                    ));
+                    func.instruction(&Instruction::Call(hash_idx));
+                    func.instruction(&Instruction::Call(lookup_idx));
+                    func.instruction(&Instruction::Call(io.print_int_idx));
+                    func.instruction(&Instruction::I32Const(
+                        static_strings
+                            .get(crate::random::RNG_PRINT_MID)
+                            .copied()
+                            .unwrap_or_default(),
+                    ));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    func.instruction(&Instruction::LocalGet(staged));
+                    func.instruction(&Instruction::I32Const(
+                        static_strings.get("step").copied().unwrap_or_default(),
+                    ));
+                    func.instruction(&Instruction::Call(hash_idx));
+                    func.instruction(&Instruction::Call(lookup_idx));
+                    func.instruction(&Instruction::Call(io.print_int_idx));
+                    func.instruction(&Instruction::I32Const(
+                        static_strings.get("}").copied().unwrap_or_default(),
+                    ));
                     func.instruction(&Instruction::Call(io.print_str_idx));
                 }
                 LocalKind::Bytes => {
@@ -11645,6 +12047,348 @@ fn compile_expr(
                 return Ok(WasmType::I64);
             }
 
+            // Case 0.45b: Prelude `copy` / `same` / `some`.
+            //
+            // `copy` is a shallow clone: lists and dicts get their own buffer,
+            // bytes are copied (mutable), structs copy their words, and every
+            // other value is immutable enough to share. `same` is identity for
+            // handles (content for strings) and equality for primitives.
+            // `some` reads the same sentinels the nullable guards use.
+            if let HirExpr::Identifier(name, _) = &**callee
+                && matches!(name.as_str(), "copy" | "same" | "some")
+                && args.iter().all(|a| a.name.is_none())
+                && functions.builtin_is_unshadowed(name)
+            {
+                fn unwrap_cell(kind: &LocalKind) -> &LocalKind {
+                    match kind {
+                        LocalKind::Cell(_, inner) => unwrap_cell(inner),
+                        other => other,
+                    }
+                }
+                if name == "copy" {
+                    if args.len() != 1 {
+                        crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                        func.instruction(&Instruction::I64Const(0));
+                        return Ok(WasmType::I64);
+                    }
+                    let arg_kind =
+                        infer_expr_kind(&args[0].value, locals, functions, table_indices, anon_map);
+                    let inner = unwrap_cell(&arg_kind).clone();
+                    let arg_ty = compile_expr(
+                        &args[0].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    return Ok(match &inner {
+                        LocalKind::Unknown => {
+                            return Err(WasmCompileError::UnsupportedExpr {
+                                message: "`copy` of a value whose kind is not known; \
+                                         use --engine=vm"
+                                    .into(),
+                                span: *span,
+                            });
+                        }
+                        LocalKind::List(_) => {
+                            coerce_type(func, arg_ty, WasmType::I32);
+                            let (idx, _, _) = functions["__aipo_list_clone"];
+                            func.instruction(&Instruction::Call(idx));
+                            WasmType::I32
+                        }
+                        LocalKind::Dict(..) => {
+                            coerce_type(func, arg_ty, WasmType::I32);
+                            let (idx, _, _) = functions["__aipo_dict_clone"];
+                            func.instruction(&Instruction::Call(idx));
+                            WasmType::I32
+                        }
+                        LocalKind::Bytes => {
+                            coerce_type(func, arg_ty, WasmType::I32);
+                            func.instruction(&Instruction::I32Const(0));
+                            func.instruction(&Instruction::I32Const(i32::MAX));
+                            let (idx, _, _) = functions["__aipo_bytes_slice"];
+                            func.instruction(&Instruction::Call(idx));
+                            WasmType::I32
+                        }
+                        LocalKind::Struct(s_name) => {
+                            let Some(layout) = structs.get(s_name).cloned() else {
+                                return Err(WasmCompileError::UnsupportedExpr {
+                                    message: format!(
+                                        "`copy` of struct `{s_name}` without a layout; \
+                                         use --engine=vm"
+                                    ),
+                                    span: *span,
+                                });
+                            };
+                            coerce_type(func, arg_ty, WasmType::I32);
+                            let base_temp = locals[&format!("__call_temp_{}", call_depth.min(7))].0;
+                            func.instruction(&Instruction::LocalSet(base_temp));
+                            let target_temp =
+                                locals[&format!("__struct_temp_{}", struct_depth.min(7))].0;
+                            func.instruction(&Instruction::I32Const(layout.size as i32));
+                            func.instruction(&Instruction::Call(alloc_func_idx));
+                            func.instruction(&Instruction::LocalSet(target_temp));
+                            for word in 0..layout.size.div_ceil(8) {
+                                let offset = (word * 8) as u64;
+                                func.instruction(&Instruction::LocalGet(target_temp));
+                                func.instruction(&Instruction::LocalGet(base_temp));
+                                func.instruction(&Instruction::I64Load(MemArg {
+                                    offset,
+                                    align: 3,
+                                    memory_index: 0,
+                                }));
+                                func.instruction(&Instruction::I64Store(MemArg {
+                                    offset,
+                                    align: 3,
+                                    memory_index: 0,
+                                }));
+                            }
+                            func.instruction(&Instruction::LocalGet(target_temp));
+                            WasmType::I32
+                        }
+                        _ => arg_ty,
+                    });
+                }
+                if name == "some" {
+                    if args.len() != 1 {
+                        crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                        func.instruction(&Instruction::I32Const(0));
+                        return Ok(WasmType::I32);
+                    }
+                    let arg_kind =
+                        infer_expr_kind(&args[0].value, locals, functions, table_indices, anon_map);
+                    let kind = unwrap_cell(&arg_kind).clone();
+                    let arg_ty = compile_expr(
+                        &args[0].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    match &kind {
+                        LocalKind::None => {
+                            func.instruction(&Instruction::Drop);
+                            func.instruction(&Instruction::I32Const(0));
+                        }
+                        LocalKind::Nullable(inner) => match &**inner {
+                            LocalKind::Int => {
+                                coerce_type(func, arg_ty, WasmType::I64);
+                                func.instruction(&Instruction::I64Const(crate::runtime::NONE_I64));
+                                func.instruction(&Instruction::I64Ne);
+                            }
+                            LocalKind::Float => {
+                                coerce_type(func, arg_ty, WasmType::F64);
+                                func.instruction(&Instruction::I64ReinterpretF64);
+                                func.instruction(&Instruction::I64Const(
+                                    crate::runtime::FLOAT_NONE_BITS,
+                                ));
+                                func.instruction(&Instruction::I64Ne);
+                            }
+                            LocalKind::Bool => {
+                                coerce_type(func, arg_ty, WasmType::I32);
+                                func.instruction(&Instruction::I32Const(2));
+                                func.instruction(&Instruction::I32Ne);
+                            }
+                            LocalKind::String
+                            | LocalKind::List(_)
+                            | LocalKind::Dict(..)
+                            | LocalKind::Bytes
+                            | LocalKind::Struct(_)
+                            | LocalKind::Fn(_)
+                            | LocalKind::Task
+                            | LocalKind::Range => {
+                                coerce_type(func, arg_ty, WasmType::I32);
+                                func.instruction(&Instruction::I32Eqz);
+                                func.instruction(&Instruction::I32Eqz);
+                            }
+                            _ => {
+                                return Err(WasmCompileError::UnsupportedExpr {
+                                    message: "`some` of a value whose kind is not known; \
+                                             use --engine=vm"
+                                        .into(),
+                                    span: *span,
+                                });
+                            }
+                        },
+                        LocalKind::Unknown => {
+                            return Err(WasmCompileError::UnsupportedExpr {
+                                message: "`some` of a value whose kind is not known; \
+                                         use --engine=vm"
+                                    .into(),
+                                span: *span,
+                            });
+                        }
+                        _ => {
+                            func.instruction(&Instruction::Drop);
+                            func.instruction(&Instruction::I32Const(1));
+                        }
+                    }
+                    return Ok(WasmType::I32);
+                }
+                // `same`
+                if args.len() != 2 {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    func.instruction(&Instruction::I32Const(0));
+                    return Ok(WasmType::I32);
+                }
+                #[derive(PartialEq)]
+                enum Family {
+                    Handle,
+                    Int,
+                    Float,
+                    Bool,
+                    None,
+                    Unknown,
+                }
+                fn family(kind: &LocalKind) -> Family {
+                    match kind {
+                        LocalKind::Cell(_, inner) | LocalKind::Nullable(inner) => family(inner),
+                        LocalKind::String
+                        | LocalKind::List(_)
+                        | LocalKind::Dict(..)
+                        | LocalKind::Bytes
+                        | LocalKind::Struct(_)
+                        | LocalKind::Fn(_)
+                        | LocalKind::Task
+                        | LocalKind::Range => Family::Handle,
+                        LocalKind::Int => Family::Int,
+                        LocalKind::Float => Family::Float,
+                        LocalKind::Bool => Family::Bool,
+                        LocalKind::None => Family::None,
+                        LocalKind::Unknown => Family::Unknown,
+                    }
+                }
+                let kind_a =
+                    infer_expr_kind(&args[0].value, locals, functions, table_indices, anon_map);
+                let kind_b =
+                    infer_expr_kind(&args[1].value, locals, functions, table_indices, anon_map);
+                let (fa, fb) = (family(&kind_a), family(&kind_b));
+                let both_strings = matches!(
+                    unwrap_cell(&kind_a),
+                    LocalKind::String | LocalKind::Nullable(_)
+                ) && matches!(
+                    unwrap_cell(&kind_b),
+                    LocalKind::String | LocalKind::Nullable(_)
+                ) && matches!(unwrap_cell(&kind_a), LocalKind::String)
+                    && matches!(unwrap_cell(&kind_b), LocalKind::String);
+                let mut compile_arg = |func: &mut Function,
+                                       arg: &aipo_hir::HirCallArg,
+                                       depth: usize,
+                                       _call_depth: usize|
+                 -> Result<WasmType, WasmCompileError> {
+                    compile_expr(
+                        &arg.value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        depth,
+                    )
+                };
+                if fa == fb && fa != Family::Unknown {
+                    match fa {
+                        Family::Handle => {
+                            let depth = call_depth.min(7);
+                            let t0 = locals[&format!("__i32_temp_{depth}")].0;
+                            let t1 = locals[&format!("__i32_temp_{}", (depth + 1).min(7))].0;
+                            let a_ty = compile_arg(func, &args[0], depth, call_depth)?;
+                            coerce_type(func, a_ty, WasmType::I32);
+                            func.instruction(&Instruction::LocalSet(t0));
+                            let b_ty = compile_arg(func, &args[1], depth, call_depth)?;
+                            coerce_type(func, b_ty, WasmType::I32);
+                            func.instruction(&Instruction::LocalSet(t1));
+                            func.instruction(&Instruction::LocalGet(t0));
+                            func.instruction(&Instruction::LocalGet(t1));
+                            if both_strings {
+                                let (eq_idx, _, _) = functions["__aipo_str_eq"];
+                                func.instruction(&Instruction::Call(eq_idx));
+                                func.instruction(&Instruction::LocalGet(t0));
+                                func.instruction(&Instruction::LocalGet(t1));
+                                func.instruction(&Instruction::I32Eq);
+                                func.instruction(&Instruction::I32Or);
+                            } else {
+                                func.instruction(&Instruction::I32Eq);
+                            }
+                        }
+                        Family::Int => {
+                            let a_ty = compile_arg(func, &args[0], call_depth, call_depth)?;
+                            coerce_type(func, a_ty, WasmType::I64);
+                            let b_ty = compile_arg(func, &args[1], call_depth, call_depth)?;
+                            coerce_type(func, b_ty, WasmType::I64);
+                            func.instruction(&Instruction::I64Eq);
+                        }
+                        Family::Float => {
+                            let a_ty = compile_arg(func, &args[0], call_depth, call_depth)?;
+                            coerce_type(func, a_ty, WasmType::F64);
+                            let b_ty = compile_arg(func, &args[1], call_depth, call_depth)?;
+                            coerce_type(func, b_ty, WasmType::F64);
+                            func.instruction(&Instruction::F64Eq);
+                        }
+                        Family::Bool => {
+                            let a_ty = compile_arg(func, &args[0], call_depth, call_depth)?;
+                            coerce_type(func, a_ty, WasmType::I32);
+                            let b_ty = compile_arg(func, &args[1], call_depth, call_depth)?;
+                            coerce_type(func, b_ty, WasmType::I32);
+                            func.instruction(&Instruction::I32Eq);
+                        }
+                        Family::None => {
+                            compile_arg(func, &args[0], call_depth, call_depth)?;
+                            func.instruction(&Instruction::Drop);
+                            compile_arg(func, &args[1], call_depth, call_depth)?;
+                            func.instruction(&Instruction::Drop);
+                            func.instruction(&Instruction::I32Const(1));
+                        }
+                        Family::Unknown => unreachable!("guarded above"),
+                    }
+                    return Ok(WasmType::I32);
+                }
+                if fa == Family::Unknown || fb == Family::Unknown {
+                    // ABI comparison: handles extend, scalars travel raw.
+                    let depth = call_depth.min(7);
+                    let t0 = locals[&format!("__i64_temp_{depth}")].0;
+                    let a_ty = compile_arg(func, &args[0], depth, call_depth)?;
+                    emit_to_abi(func, a_ty);
+                    func.instruction(&Instruction::LocalSet(t0));
+                    let b_ty = compile_arg(func, &args[1], depth, call_depth)?;
+                    emit_to_abi(func, b_ty);
+                    func.instruction(&Instruction::LocalGet(t0));
+                    func.instruction(&Instruction::I64Eq);
+                    return Ok(WasmType::I32);
+                }
+                compile_arg(func, &args[0], call_depth, call_depth)?;
+                func.instruction(&Instruction::Drop);
+                compile_arg(func, &args[1], call_depth, call_depth)?;
+                func.instruction(&Instruction::Drop);
+                func.instruction(&Instruction::I32Const(0));
+                return Ok(WasmType::I32);
+            }
+
             // Case 0.46b: `encoding.<fn>(...)` module calls.
             if let HirExpr::Dot(base, method_name, _) = &**callee
                 && let HirExpr::Identifier(mod_name, _) = &**base
@@ -12212,6 +12956,345 @@ fn compile_expr(
                 } else {
                     WasmType::I64
                 });
+            }
+
+            // Case 0.46f: `random.<fn>(...)` module calls and `Rng` methods.
+            //
+            // Canon's SplitMix64 state is a (seed, step) pair; the default
+            // generator lives in two globals and each `Rng` handle carries its
+            // own pair in a dict (see the random helpers).
+            if let HirExpr::Dot(base, method_name, _) = &**callee
+                && let HirExpr::Identifier(mod_name, _) = &**base
+                && mod_name == "random"
+                && !locals.contains_key(mod_name)
+            {
+                let known = matches!(
+                    method_name.as_str(),
+                    "create" | "seed" | "int" | "float" | "bool" | "choice" | "shuffle"
+                );
+                if !known {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: format!(
+                            "`random.{method_name}` is not implemented in the Wasm backend; \
+                             use --engine=vm"
+                        ),
+                        span: *span,
+                    });
+                }
+                let arity_ok = match method_name.as_str() {
+                    "create" => matches!(args.len(), 0 | 1),
+                    "seed" | "choice" | "shuffle" => args.len() == 1,
+                    "int" => args.len() == 2,
+                    _ => args.is_empty(),
+                };
+                if !arity_ok {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    func.instruction(&Instruction::I64Const(0));
+                    return Ok(WasmType::I64);
+                }
+                let mut cx = |func: &mut Function, expr: &HirExpr| {
+                    compile_expr(
+                        expr,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )
+                };
+                let depth = call_depth.min(7);
+                let t_i64_a = locals[&format!("__i64_temp_{depth}")].0;
+                let t_i64_b = locals[&format!("__i64_temp_{}", (depth + 1).min(7))].0;
+                let t_i32 = locals[&format!("__i32_temp_{depth}")].0;
+                let elem_ty = |arg: &HirExpr| -> WasmType {
+                    match infer_expr_kind(arg, locals, functions, table_indices, anon_map) {
+                        LocalKind::List(element) => kind_wasm_type(&element),
+                        _ => WasmType::I64,
+                    }
+                };
+                match method_name.as_str() {
+                    "create" => {
+                        if args.is_empty() {
+                            func.instruction(&Instruction::I64Const(0));
+                        } else {
+                            if statically_not_int(&infer_expr_kind(
+                                &args[0].value,
+                                locals,
+                                functions,
+                                table_indices,
+                                anon_map,
+                            )) {
+                                crate::runtime::emit_trap(
+                                    func,
+                                    crate::runtime::PANIC_TYPE_MISMATCH,
+                                );
+                            }
+                            let ty = cx(func, &args[0].value)?;
+                            coerce_type(func, ty, WasmType::I64);
+                        }
+                        let (idx, _, _) = functions["__aipo_rng_create"];
+                        func.instruction(&Instruction::Call(idx));
+                        return Ok(WasmType::I32);
+                    }
+                    "seed" => {
+                        if statically_not_int(&infer_expr_kind(
+                            &args[0].value,
+                            locals,
+                            functions,
+                            table_indices,
+                            anon_map,
+                        )) {
+                            crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                        }
+                        let ty = cx(func, &args[0].value)?;
+                        coerce_type(func, ty, WasmType::I64);
+                        func.instruction(&Instruction::GlobalSet(async_helpers.rng_seed));
+                        func.instruction(&Instruction::I64Const(0));
+                        func.instruction(&Instruction::GlobalSet(async_helpers.rng_step));
+                        func.instruction(&Instruction::I64Const(0));
+                        return Ok(WasmType::I64);
+                    }
+                    "int" => {
+                        for argument in args {
+                            if statically_not_int(&infer_expr_kind(
+                                &argument.value,
+                                locals,
+                                functions,
+                                table_indices,
+                                anon_map,
+                            )) {
+                                crate::runtime::emit_trap(
+                                    func,
+                                    crate::runtime::PANIC_TYPE_MISMATCH,
+                                );
+                            }
+                        }
+                        let ty = cx(func, &args[0].value)?;
+                        coerce_type(func, ty, WasmType::I64);
+                        func.instruction(&Instruction::LocalSet(t_i64_a));
+                        let ty = cx(func, &args[1].value)?;
+                        coerce_type(func, ty, WasmType::I64);
+                        func.instruction(&Instruction::LocalSet(t_i64_b));
+                        func.instruction(&Instruction::I32Const(0));
+                        let (next_idx, _, _) = functions["__aipo_rng_next_default"];
+                        func.instruction(&Instruction::Call(next_idx));
+                        func.instruction(&Instruction::LocalGet(t_i64_a));
+                        func.instruction(&Instruction::LocalGet(t_i64_b));
+                        let (idx, _, _) = functions["__aipo_rng_int"];
+                        func.instruction(&Instruction::Call(idx));
+                        return Ok(WasmType::I64);
+                    }
+                    "float" | "bool" => {
+                        func.instruction(&Instruction::I32Const(0));
+                        let (next_idx, _, _) = functions["__aipo_rng_next_default"];
+                        func.instruction(&Instruction::Call(next_idx));
+                        if method_name == "float" {
+                            func.instruction(&Instruction::I64Const(11));
+                            func.instruction(&Instruction::I64ShrU);
+                            func.instruction(&Instruction::F64ConvertI64U);
+                            func.instruction(&Instruction::F64Const(
+                                (1.0 / 9_007_199_254_740_992.0).into(),
+                            ));
+                            func.instruction(&Instruction::F64Mul);
+                            return Ok(WasmType::F64);
+                        }
+                        func.instruction(&Instruction::I64Const(1));
+                        func.instruction(&Instruction::I64And);
+                        func.instruction(&Instruction::I32WrapI64);
+                        return Ok(WasmType::I32);
+                    }
+                    "choice" => {
+                        let ty = cx(func, &args[0].value)?;
+                        coerce_type(func, ty, WasmType::I32);
+                        func.instruction(&Instruction::LocalSet(t_i32));
+                        func.instruction(&Instruction::I32Const(0));
+                        let (next_idx, _, _) = functions["__aipo_rng_next_default"];
+                        func.instruction(&Instruction::Call(next_idx));
+                        func.instruction(&Instruction::LocalGet(t_i32));
+                        let (idx, _, _) = functions["__aipo_rng_choice"];
+                        func.instruction(&Instruction::Call(idx));
+                        let result_ty = elem_ty(&args[0].value);
+                        match result_ty {
+                            WasmType::F64 => {
+                                func.instruction(&Instruction::F64ReinterpretI64);
+                            }
+                            WasmType::I32 => {
+                                func.instruction(&Instruction::I32WrapI64);
+                            }
+                            _ => {}
+                        }
+                        return Ok(result_ty);
+                    }
+                    _ => {
+                        // shuffle
+                        func.instruction(&Instruction::I32Const(0));
+                        let ty = cx(func, &args[0].value)?;
+                        coerce_type(func, ty, WasmType::I32);
+                        let (idx, _, _) = functions["__aipo_rng_shuffle_default"];
+                        func.instruction(&Instruction::Call(idx));
+                        return Ok(WasmType::I32);
+                    }
+                }
+            }
+            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+                && matches!(
+                    infer_expr_kind(receiver, locals, functions, table_indices, anon_map),
+                    LocalKind::Struct(name) if name == "Rng"
+                )
+                && matches!(
+                    method_name.as_str(),
+                    "int" | "float" | "bool" | "choice" | "shuffle"
+                )
+            {
+                let arity_ok = match method_name.as_str() {
+                    "int" => args.len() == 2,
+                    "choice" | "shuffle" => args.len() == 1,
+                    _ => args.is_empty(),
+                };
+                if !arity_ok {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    func.instruction(&Instruction::I64Const(0));
+                    return Ok(WasmType::I64);
+                }
+                let depth = call_depth.min(7);
+                let dict_temp = locals[&format!("__i32_temp_{depth}")].0;
+                let t_i64_a = locals[&format!("__i64_temp_{depth}")].0;
+                let t_i64_b = locals[&format!("__i64_temp_{}", (depth + 1).min(7))].0;
+                let list_temp = locals[&format!("__i32_temp_{}", (depth + 1).min(7))].0;
+                let r_ty = compile_expr(
+                    receiver,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, r_ty, WasmType::I32);
+                func.instruction(&Instruction::LocalSet(dict_temp));
+                let mut cx = |func: &mut Function, expr: &HirExpr| {
+                    compile_expr(
+                        expr,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )
+                };
+                match method_name.as_str() {
+                    "int" => {
+                        for argument in args {
+                            if statically_not_int(&infer_expr_kind(
+                                &argument.value,
+                                locals,
+                                functions,
+                                table_indices,
+                                anon_map,
+                            )) {
+                                crate::runtime::emit_trap(
+                                    func,
+                                    crate::runtime::PANIC_TYPE_MISMATCH,
+                                );
+                            }
+                        }
+                        let ty = cx(func, &args[0].value)?;
+                        coerce_type(func, ty, WasmType::I64);
+                        func.instruction(&Instruction::LocalSet(t_i64_a));
+                        let ty = cx(func, &args[1].value)?;
+                        coerce_type(func, ty, WasmType::I64);
+                        func.instruction(&Instruction::LocalSet(t_i64_b));
+                        func.instruction(&Instruction::LocalGet(dict_temp));
+                        let (next_idx, _, _) = functions["__aipo_rng_next"];
+                        func.instruction(&Instruction::Call(next_idx));
+                        func.instruction(&Instruction::LocalGet(t_i64_a));
+                        func.instruction(&Instruction::LocalGet(t_i64_b));
+                        let (idx, _, _) = functions["__aipo_rng_int"];
+                        func.instruction(&Instruction::Call(idx));
+                        return Ok(WasmType::I64);
+                    }
+                    "float" | "bool" => {
+                        func.instruction(&Instruction::LocalGet(dict_temp));
+                        let (next_idx, _, _) = functions["__aipo_rng_next"];
+                        func.instruction(&Instruction::Call(next_idx));
+                        if method_name == "float" {
+                            func.instruction(&Instruction::I64Const(11));
+                            func.instruction(&Instruction::I64ShrU);
+                            func.instruction(&Instruction::F64ConvertI64U);
+                            func.instruction(&Instruction::F64Const(
+                                (1.0 / 9_007_199_254_740_992.0).into(),
+                            ));
+                            func.instruction(&Instruction::F64Mul);
+                            return Ok(WasmType::F64);
+                        }
+                        func.instruction(&Instruction::I64Const(1));
+                        func.instruction(&Instruction::I64And);
+                        func.instruction(&Instruction::I32WrapI64);
+                        return Ok(WasmType::I32);
+                    }
+                    "choice" => {
+                        let ty = cx(func, &args[0].value)?;
+                        coerce_type(func, ty, WasmType::I32);
+                        func.instruction(&Instruction::LocalSet(list_temp));
+                        func.instruction(&Instruction::LocalGet(dict_temp));
+                        let (next_idx, _, _) = functions["__aipo_rng_next"];
+                        func.instruction(&Instruction::Call(next_idx));
+                        func.instruction(&Instruction::LocalGet(list_temp));
+                        let (idx, _, _) = functions["__aipo_rng_choice"];
+                        func.instruction(&Instruction::Call(idx));
+                        let result_ty = match infer_expr_kind(
+                            &args[0].value,
+                            locals,
+                            functions,
+                            table_indices,
+                            anon_map,
+                        ) {
+                            LocalKind::List(element) => kind_wasm_type(&element),
+                            _ => WasmType::I64,
+                        };
+                        match result_ty {
+                            WasmType::F64 => {
+                                func.instruction(&Instruction::F64ReinterpretI64);
+                            }
+                            WasmType::I32 => {
+                                func.instruction(&Instruction::I32WrapI64);
+                            }
+                            _ => {}
+                        }
+                        return Ok(result_ty);
+                    }
+                    _ => {
+                        func.instruction(&Instruction::LocalGet(dict_temp));
+                        let ty = cx(func, &args[0].value)?;
+                        coerce_type(func, ty, WasmType::I32);
+                        let (idx, _, _) = functions["__aipo_rng_shuffle"];
+                        func.instruction(&Instruction::Call(idx));
+                        return Ok(WasmType::I32);
+                    }
+                }
             }
 
             // Case 0.47: `math.<fn>(...)` module calls.
@@ -14663,18 +15746,43 @@ fn compile_expr(
 
             // Case 0.82b: Dict `.get(...)`
             //
-            // Canon has two reads with different contracts: `d[k]` faults on a
-            // missing key and `d.get(k)` returns `none`. The module helpers model
-            // both, so the receiver form maps onto the lookup helper.
+            // Canon returns the value or `none`. The value kind picks the
+            // sentinel the absent case answers: `i64::MIN` for Int, a quiet
+            // NaN pattern for Float, 2 for Bool, and the null pointer for
+            // handles, so a stored zero stays tellable from a missing key.
+            // An unknown value kind has no sentinel to pick, so it stays a
+            // declared refusal.
             if let HirExpr::Dot(receiver, method_name, _) = &**callee
                 && method_name == "get"
                 && args.len() == 1
             {
                 let receiver_kind =
                     infer_expr_kind(receiver, locals, functions, table_indices, anon_map);
-                if matches!(receiver_kind, LocalKind::Dict(..)) {
-                    let (dict_get_idx, _, _) = functions["__aipo_dict_lookup"];
+                if let LocalKind::Dict(key_kind0, value_kind0) = &receiver_kind {
+                    fn unwrap_kind(kind: &LocalKind) -> LocalKind {
+                        match kind {
+                            LocalKind::Nullable(inner) | LocalKind::Cell(_, inner) => {
+                                unwrap_kind(inner)
+                            }
+                            other => other.clone(),
+                        }
+                    }
+                    let value_kind = unwrap_kind(value_kind0);
+                    if matches!(value_kind, LocalKind::Unknown) {
+                        return Err(WasmCompileError::UnsupportedExpr {
+                            message: "`dict.get` on a dictionary of unknown value kind; \
+                                     use --engine=vm"
+                                .into(),
+                            span: *span,
+                        });
+                    }
+                    let (lookup_idx, _, _) = functions["__aipo_dict_lookup"];
+                    let (has_idx, _, _) = functions["__aipo_dict_has"];
                     let (string_hash_idx, _, _) = functions["__aipo_string_hash"];
+                    let depth = call_depth.min(7);
+                    let dict_temp = locals[&format!("__i32_temp_{depth}")].0;
+                    let key_temp = locals[&format!("__i64_temp_{depth}")].0;
+
                     let r_ty = compile_expr(
                         receiver,
                         func,
@@ -14692,6 +15800,8 @@ fn compile_expr(
                         call_depth,
                     )?;
                     coerce_type(func, r_ty, WasmType::I32);
+                    func.instruction(&Instruction::LocalSet(dict_temp));
+
                     let key_expr = &args[0].value;
                     let key_kind =
                         infer_expr_kind(key_expr, locals, functions, table_indices, anon_map);
@@ -14711,24 +15821,60 @@ fn compile_expr(
                         struct_depth,
                         call_depth,
                     )?;
-                    if matches!(key_kind, LocalKind::String) {
+                    if matches!(unwrap_kind(&key_kind), LocalKind::String)
+                        || matches!(unwrap_kind(key_kind0), LocalKind::String)
+                    {
                         coerce_type(func, k_ty, WasmType::I32);
                         func.instruction(&Instruction::Call(string_hash_idx));
                     } else {
                         coerce_type(func, k_ty, WasmType::I64);
                     }
-                    func.instruction(&Instruction::Call(dict_get_idx));
-                    // `none` is the zero sentinel here, so a stored `0` and an
-                    // absent key are the same value. Returning either would report
-                    // the wrong answer for the other case, so this contract is left
-                    // to the canonical VM until the backend has a tagged none.
-                    let _ = dict_get_idx;
-                    return Err(WasmCompileError::UnsupportedExpr {
-                        message: "`dict.get` cannot distinguish `none` from a stored \
-                                  `0` in this backend; use --engine=vm"
-                            .into(),
-                        span: *span,
-                    });
+                    func.instruction(&Instruction::LocalSet(key_temp));
+
+                    let result_ty: WasmType = kind_wasm_type(&value_kind);
+                    func.instruction(&Instruction::LocalGet(dict_temp));
+                    func.instruction(&Instruction::LocalGet(key_temp));
+                    func.instruction(&Instruction::Call(has_idx));
+                    func.instruction(&Instruction::If(BlockType::Result(match result_ty {
+                        WasmType::I32 => ValType::I32,
+                        WasmType::F64 => ValType::F64,
+                        _ => ValType::I64,
+                    })));
+                    func.instruction(&Instruction::LocalGet(dict_temp));
+                    func.instruction(&Instruction::LocalGet(key_temp));
+                    func.instruction(&Instruction::Call(lookup_idx));
+                    match result_ty {
+                        WasmType::F64 => {
+                            func.instruction(&Instruction::F64ReinterpretI64);
+                        }
+                        WasmType::I32 => {
+                            func.instruction(&Instruction::I32WrapI64);
+                        }
+                        _ => {}
+                    }
+                    func.instruction(&Instruction::Else);
+                    match value_kind {
+                        LocalKind::Float => {
+                            func.instruction(&Instruction::I64Const(
+                                crate::runtime::FLOAT_NONE_BITS,
+                            ));
+                            func.instruction(&Instruction::F64ReinterpretI64);
+                        }
+                        LocalKind::Bool => {
+                            func.instruction(&Instruction::I32Const(2));
+                        }
+                        LocalKind::Int => {
+                            func.instruction(&Instruction::I64Const(crate::runtime::NONE_I64));
+                        }
+                        _ if result_ty == WasmType::I32 => {
+                            func.instruction(&Instruction::I32Const(0));
+                        }
+                        _ => {
+                            func.instruction(&Instruction::I64Const(crate::runtime::NONE_I64));
+                        }
+                    }
+                    func.instruction(&Instruction::End);
+                    return Ok(result_ty);
                 }
             }
 
@@ -16216,6 +17362,42 @@ fn compile_expr(
             }
         }
         HirExpr::Dot(receiver, field_name, span) => {
+            // `Rng.seed` / `Rng.step` read the backing dict entries.
+            if matches!(field_name.as_str(), "seed" | "step")
+                && matches!(
+                    infer_expr_kind(receiver, locals, functions, table_indices, anon_map),
+                    LocalKind::Struct(name) if name == "Rng"
+                )
+            {
+                let r_ty = compile_expr(
+                    receiver,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, r_ty, WasmType::I32);
+                func.instruction(&Instruction::I32Const(
+                    static_strings
+                        .get(field_name.as_str())
+                        .copied()
+                        .unwrap_or_default(),
+                ));
+                let (hash_idx, _, _) = functions["__aipo_string_hash"];
+                func.instruction(&Instruction::Call(hash_idx));
+                let (lookup_idx, _, _) = functions["__aipo_dict_lookup"];
+                func.instruction(&Instruction::Call(lookup_idx));
+                return Ok(WasmType::I64);
+            }
             if let HirExpr::Identifier(rec_name, _) = &**receiver {
                 let candidate_variant = format!("{rec_name}.{field_name}");
                 if let Some(variant_layout) = structs.get(&candidate_variant)
@@ -16556,8 +17738,19 @@ fn compile_expr(
             // String handle as a pointer (`1056`), which is how
             // `parse_age(x) or_else "fallback"` first broke. The resolved side
             // wins there; two resolved, conflicting kinds stay a refusal.
+            // `T? or_else T` (a `dict.get` fallback, say) shares one
+            // representation once the nullable wrapper is stripped.
+            fn strip_nullable(kind: &LocalKind) -> &LocalKind {
+                match kind {
+                    LocalKind::Nullable(inner) | LocalKind::Cell(_, inner) => strip_nullable(inner),
+                    other => other,
+                }
+            }
+            let same_unwrapped = strip_nullable(&l_kind) == strip_nullable(&r_kind);
             let result_ty = if l_result_ty == r_result_ty {
                 l_result_ty
+            } else if same_unwrapped {
+                kind_wasm_type(&l_kind)
             } else {
                 match (
                     matches!(l_kind, LocalKind::Unknown),

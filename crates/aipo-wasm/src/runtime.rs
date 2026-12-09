@@ -19,6 +19,11 @@ use wasm_encoder::{BlockType, Function, Instruction, MemArg, ValType};
 /// free to mean `none`. Zero is not free: `string.find("abc", "a")` answers 0.
 pub(super) const NONE_I64: i64 = i64::MIN;
 
+/// Bit pattern of the `none` sentinel for a nullable `Float`. A quiet NaN the
+/// arithmetic guards reject as non-finite long before it can be stored, so the
+/// pattern stays free for the same reason `i64::MIN` does for `Int`.
+pub(super) const FLOAT_NONE_BITS: i64 = 0x7ff8_0000_0000_0000;
+
 pub(super) const PANIC_GLOBAL: u32 = 5;
 
 pub(super) const PANIC_INDEX: i32 = 1;
@@ -5881,6 +5886,118 @@ pub(super) fn build_str_len_function() -> Function {
 
     func.instruction(&Instruction::LocalGet(3));
     func.instruction(&Instruction::I64ExtendI32U);
+    func.instruction(&Instruction::End);
+    func
+}
+
+/// Builds `__aipo_list_clone(list: i32) -> i32`: a shallow copy with its own
+/// buffer, so mutating the copy never touches the source list.
+pub(super) fn build_list_clone_function(
+    list_new_idx: u32,
+    list_set_idx: u32,
+    list_len_idx: u32,
+    list_get_idx: u32,
+) -> Function {
+    // param 0 = src; locals: 1=len, 2=dst, 3=i
+    let mut func = Function::new([(3, ValType::I32)]);
+
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::Call(list_len_idx));
+    func.instruction(&Instruction::I32WrapI64);
+    func.instruction(&Instruction::LocalSet(1));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::Call(list_new_idx));
+    func.instruction(&Instruction::LocalSet(2));
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::LocalSet(3));
+
+    func.instruction(&Instruction::Block(BlockType::Empty));
+    func.instruction(&Instruction::Loop(BlockType::Empty));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::I32GeS);
+    func.instruction(&Instruction::BrIf(1));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::Call(list_get_idx));
+    func.instruction(&Instruction::Call(list_set_idx));
+    func.instruction(&Instruction::Drop);
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::LocalSet(3));
+    func.instruction(&Instruction::Br(0));
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::End);
+
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::End);
+    func
+}
+
+/// Builds `__aipo_dict_clone(dict: i32) -> i32`: a shallow copy with its own
+/// entry block (header count + 24-byte entries copied verbatim).
+pub(super) fn build_dict_clone_function(dict_new_idx: u32) -> Function {
+    // param 0 = src; locals: 1=dst, 2=count, 3=i, 4=bytes
+    let mut func = Function::new([(4, ValType::I32)]);
+
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalSet(2));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::Call(dict_new_idx));
+    func.instruction(&Instruction::LocalSet(1));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Store(MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalGet(2));
+    func.instruction(&Instruction::I32Const(24));
+    func.instruction(&Instruction::I32Mul);
+    func.instruction(&Instruction::LocalSet(4));
+    func.instruction(&Instruction::I32Const(0));
+    func.instruction(&Instruction::LocalSet(3));
+
+    func.instruction(&Instruction::Block(BlockType::Empty));
+    func.instruction(&Instruction::Loop(BlockType::Empty));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::LocalGet(4));
+    func.instruction(&Instruction::I32GeS);
+    func.instruction(&Instruction::BrIf(1));
+    func.instruction(&Instruction::LocalGet(1));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::LocalGet(0));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::I32Load8U(MemArg {
+        offset: 8,
+        align: 0,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::I32Store8(MemArg {
+        offset: 8,
+        align: 0,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::LocalGet(3));
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::I32Add);
+    func.instruction(&Instruction::LocalSet(3));
+    func.instruction(&Instruction::Br(0));
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::End);
+
+    func.instruction(&Instruction::LocalGet(1));
     func.instruction(&Instruction::End);
     func
 }
