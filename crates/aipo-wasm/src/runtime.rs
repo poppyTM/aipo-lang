@@ -31,6 +31,7 @@ pub(super) const PANIC_TYPE_MISMATCH: i32 = 6;
 pub(super) const PANIC_AWAIT_CYCLE: i32 = 7;
 /// Division or modulo by zero, which the VM reports as a fault rather than inf/NaN.
 pub(super) const PANIC_DIV_ZERO: i32 = 8;
+pub(super) const PANIC_NON_FINITE: i32 = 9;
 
 /// Records `code` in the panic global and traps. The host reads it back after the
 /// trap to report the language-level diagnostic.

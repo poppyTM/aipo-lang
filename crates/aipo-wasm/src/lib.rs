@@ -1,10 +1,12 @@
 //! WebAssembly (Wasm 2.0 / WASI) binary module emitter and execution foundation for Aipo (ADP-013).
 
 mod analysis;
+mod binary;
 pub mod compiler;
 pub mod emitter;
 mod encoding;
 pub mod error;
+mod path;
 pub mod runner;
 mod runtime;
 pub mod types;

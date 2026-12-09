@@ -125,6 +125,32 @@ fn statically_not_text_or_bytes(kind: &LocalKind) -> bool {
     }
 }
 
+/// Whether a value of this kind can be neither a `String` nor a `List`.
+///
+/// `path.join` accepts strings and lists of strings, so only a kind that is
+/// provably something else lets the emitter trap up front.
+fn statically_not_string_or_list(kind: &LocalKind) -> bool {
+    match kind {
+        LocalKind::Unknown | LocalKind::Nullable(_) => false,
+        LocalKind::String | LocalKind::List(_) => false,
+        LocalKind::Cell(_, inner) => statically_not_string_or_list(inner),
+        _ => true,
+    }
+}
+
+/// Whether a value of this kind is provably not an `Int`.
+///
+/// Integer `binary.write_*` values and indexes insist on `Int` (or `Byte`,
+/// which this backend carries as an int), so a concrete other kind traps.
+fn statically_not_int(kind: &LocalKind) -> bool {
+    match kind {
+        LocalKind::Unknown | LocalKind::Nullable(_) => false,
+        LocalKind::Int => false,
+        LocalKind::Cell(_, inner) => statically_not_int(inner),
+        _ => true,
+    }
+}
+
 /// Whether two kinds share the `i32` representation but render differently.
 ///
 /// `Bytes` prints as `<bytes>` while a `String` prints its payload, and `i32`
@@ -1944,6 +1970,32 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
         INVARIANT_PREFIX,
         INVARIANT_SUFFIX,
         "<bytes>",
+        "[TRACE] ",
+        "[DEBUG] ",
+        "[INFO] ",
+        "[WARNING] ",
+        "[ERROR] ",
+        " ",
+        "{",
+        "}",
+        ".",
+        "/",
+        crate::binary::INTEGER_PREFIX,
+        crate::binary::UNSIGNED_PREFIX,
+        crate::binary::SAFE_SUFFIX,
+        crate::binary::VALUE_PREFIX,
+        crate::binary::VARINT_PREFIX,
+        crate::binary::VARINT_EXCEEDS_SUFFIX,
+        crate::binary::VARINT_NEGATIVE_SUFFIX,
+        crate::binary::VARINT_OVERFLOW,
+        crate::binary::VARINT_UNEXPECTED_END,
+        " out of range for i8 (-128..=127)",
+        " out of range for u8 (0..=255)",
+        " out of range for i16",
+        " out of range for u16 (0..=65535)",
+        " out of range for i32",
+        " out of range for u32",
+        " must be non-negative for u64",
         crate::encoding::INVALID_UTF8_PREFIX,
         crate::encoding::UTF8_SEQUENCE_PREFIX,
         crate::encoding::UTF8_SEQUENCE_SUFFIX,
@@ -3279,6 +3331,311 @@ pub fn compile_hir(program: &HirProgram) -> Result<Vec<u8>, WasmCompileError> {
                 encoding_str(crate::encoding::HEX_NON_DIGIT),
             )
         },
+    );
+
+    // `path` helpers: pure string manipulation over the shared layout.
+    let dot_ptr = encoding_str(".");
+    let slash_ptr = encoding_str("/");
+    let empty_ptr = encoding_str("");
+    let (list_len_idx0, _, _) = functions["__aipo_list_len"];
+    let (list_get_idx0, _, _) = functions["__aipo_list_get"];
+
+    let path_is_abs_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_path_is_absolute",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        crate::path::build_path_is_absolute_function,
+    );
+    let path_normalize_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_path_normalize",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || crate::path::build_path_normalize_function(alloc_func_idx, dot_ptr),
+    );
+    let _path_basename_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_path_basename",
+        &[WasmType::I32, WasmType::I32],
+        &[WasmType::I32],
+        || crate::path::build_path_basename_function(bytes_slice_func_idx),
+    );
+    let _path_dirname_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_path_dirname",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::path::build_path_dirname_function(
+                bytes_slice_func_idx,
+                path_is_abs_idx,
+                slash_ptr,
+                dot_ptr,
+            )
+        },
+    );
+    let _path_ext_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_path_ext",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || crate::path::build_path_ext_function(bytes_slice_func_idx),
+    );
+    let _path_join_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_path_join",
+        &[WasmType::I32],
+        &[WasmType::I32],
+        || {
+            crate::path::build_path_join_function(
+                list_len_idx0,
+                list_get_idx0,
+                concat_idx,
+                path_is_abs_idx,
+                path_normalize_idx,
+                slash_ptr,
+                dot_ptr,
+                empty_ptr,
+            )
+        },
+    );
+
+    // `binary` helpers: explicit-endian reads/writes plus varints and slice.
+    let (list_new_idx_b, _, _) = functions["__aipo_list_new"];
+    let (list_set_idx_b, _, _) = functions["__aipo_list_set"];
+    let u64_to_str_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_u64_to_str",
+        &[WasmType::I64],
+        &[WasmType::I32],
+        || crate::binary::build_u64_to_str_function(alloc_func_idx),
+    );
+    {
+        use crate::binary::ReadKind;
+        let reads: [(&str, u32, bool, ReadKind); 18] = [
+            ("i8", 1, false, ReadKind::Signed),
+            ("u8", 1, false, ReadKind::Unsigned),
+            ("i16_le", 2, false, ReadKind::Signed),
+            ("i16_be", 2, true, ReadKind::Signed),
+            ("u16_le", 2, false, ReadKind::Unsigned),
+            ("u16_be", 2, true, ReadKind::Unsigned),
+            ("i32_le", 4, false, ReadKind::Signed),
+            ("i32_be", 4, true, ReadKind::Signed),
+            ("u32_le", 4, false, ReadKind::Unsigned),
+            ("u32_be", 4, true, ReadKind::Unsigned),
+            ("i64_le", 8, false, ReadKind::Signed),
+            ("i64_be", 8, true, ReadKind::Signed),
+            ("u64_le", 8, false, ReadKind::Unsigned),
+            ("u64_be", 8, true, ReadKind::Unsigned),
+            ("f32_le", 4, false, ReadKind::Float32),
+            ("f32_be", 4, true, ReadKind::Float32),
+            ("f64_le", 8, false, ReadKind::Float64),
+            ("f64_be", 8, true, ReadKind::Float64),
+        ];
+        for (suffix, size, be, kind) in reads {
+            let is_float = matches!(kind, ReadKind::Float32 | ReadKind::Float64);
+            let (safe_prefix, safe_suffix) = match (size, kind) {
+                (8, ReadKind::Signed) => (
+                    encoding_str(crate::binary::INTEGER_PREFIX),
+                    encoding_str(crate::binary::SAFE_SUFFIX),
+                ),
+                (8, ReadKind::Unsigned) => (
+                    encoding_str(crate::binary::UNSIGNED_PREFIX),
+                    encoding_str(crate::binary::SAFE_SUFFIX),
+                ),
+                _ => (0, 0),
+            };
+            add_runtime_helper(
+                &mut emitter,
+                &mut functions,
+                &format!("__aipo_binary_read_{suffix}"),
+                &[WasmType::I32, WasmType::I64],
+                &[if is_float {
+                    WasmType::F64
+                } else {
+                    WasmType::I64
+                }],
+                || {
+                    crate::binary::build_binary_read_function(
+                        size,
+                        be,
+                        kind,
+                        failure_globals.status_idx,
+                        failure_globals.message_idx,
+                        concat_idx,
+                        int_to_str_idx,
+                        u64_to_str_idx,
+                        safe_prefix,
+                        safe_suffix,
+                    )
+                },
+            );
+        }
+        let writes: [(&str, u32, bool, i64, i64, &str); 14] = [
+            (
+                "i8",
+                1,
+                false,
+                -128,
+                127,
+                " out of range for i8 (-128..=127)",
+            ),
+            ("u8", 1, false, 0, 255, " out of range for u8 (0..=255)"),
+            ("i16_le", 2, false, -32_768, 32_767, " out of range for i16"),
+            ("i16_be", 2, true, -32_768, 32_767, " out of range for i16"),
+            (
+                "u16_le",
+                2,
+                false,
+                0,
+                65_535,
+                " out of range for u16 (0..=65535)",
+            ),
+            (
+                "u16_be",
+                2,
+                true,
+                0,
+                65_535,
+                " out of range for u16 (0..=65535)",
+            ),
+            (
+                "i32_le",
+                4,
+                false,
+                i64::from(i32::MIN),
+                i64::from(i32::MAX),
+                " out of range for i32",
+            ),
+            (
+                "i32_be",
+                4,
+                true,
+                i64::from(i32::MIN),
+                i64::from(i32::MAX),
+                " out of range for i32",
+            ),
+            (
+                "u32_le",
+                4,
+                false,
+                0,
+                4_294_967_295,
+                " out of range for u32",
+            ),
+            ("u32_be", 4, true, 0, 4_294_967_295, " out of range for u32"),
+            ("i64_le", 8, false, i64::MIN, i64::MAX, ""),
+            ("i64_be", 8, true, i64::MIN, i64::MAX, ""),
+            (
+                "u64_le",
+                8,
+                false,
+                0,
+                i64::MAX,
+                " must be non-negative for u64",
+            ),
+            (
+                "u64_be",
+                8,
+                true,
+                0,
+                i64::MAX,
+                " must be non-negative for u64",
+            ),
+        ];
+        for (suffix, size, be, lo, hi, range_suffix) in writes {
+            let suffix_ptr = encoding_str(range_suffix);
+            add_runtime_helper(
+                &mut emitter,
+                &mut functions,
+                &format!("__aipo_binary_write_{suffix}"),
+                &[WasmType::I32, WasmType::I64, WasmType::I64],
+                &[WasmType::I64],
+                || {
+                    crate::binary::build_binary_write_int_function(
+                        size,
+                        be,
+                        lo,
+                        hi,
+                        failure_globals.status_idx,
+                        failure_globals.message_idx,
+                        concat_idx,
+                        int_to_str_idx,
+                        encoding_str(crate::binary::VALUE_PREFIX),
+                        suffix_ptr,
+                    )
+                },
+            );
+        }
+        for (suffix, size, be) in [
+            ("f32_le", 4u32, false),
+            ("f32_be", 4u32, true),
+            ("f64_le", 8u32, false),
+            ("f64_be", 8u32, true),
+        ] {
+            add_runtime_helper(
+                &mut emitter,
+                &mut functions,
+                &format!("__aipo_binary_write_{suffix}"),
+                &[WasmType::I32, WasmType::I64, WasmType::F64],
+                &[WasmType::I64],
+                || crate::binary::build_binary_write_float_function(size, be),
+            );
+        }
+    }
+    let _binary_write_varint_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_binary_write_varint",
+        &[WasmType::I32, WasmType::I64, WasmType::I64],
+        &[WasmType::I64],
+        || {
+            crate::binary::build_binary_write_varint_function(
+                failure_globals.status_idx,
+                failure_globals.message_idx,
+                concat_idx,
+                int_to_str_idx,
+                encoding_str(crate::binary::VARINT_PREFIX),
+                encoding_str(crate::binary::VARINT_NEGATIVE_SUFFIX),
+            )
+        },
+    );
+    let _binary_read_varint_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_binary_read_varint",
+        &[WasmType::I32, WasmType::I64],
+        &[WasmType::I32],
+        || {
+            crate::binary::build_binary_read_varint_function(
+                failure_globals.status_idx,
+                failure_globals.message_idx,
+                concat_idx,
+                u64_to_str_idx,
+                list_new_idx_b,
+                list_set_idx_b,
+                encoding_str(crate::binary::VARINT_OVERFLOW),
+                encoding_str(crate::binary::VARINT_PREFIX),
+                encoding_str(crate::binary::VARINT_EXCEEDS_SUFFIX),
+                encoding_str(crate::binary::VARINT_UNEXPECTED_END),
+            )
+        },
+    );
+    let _binary_slice_idx = add_runtime_helper(
+        &mut emitter,
+        &mut functions,
+        "__aipo_binary_slice",
+        &[WasmType::I32, WasmType::I64, WasmType::I64],
+        &[WasmType::I32],
+        || crate::binary::build_binary_slice_function(bytes_slice_func_idx),
     );
 
     let async_helpers = AsyncHelpers {
@@ -11388,6 +11745,473 @@ fn compile_expr(
                     }
                 }
                 return Ok(WasmType::I32);
+            }
+
+            // Case 0.46c: `log.<level>(...)` module calls.
+            //
+            // Canon writes one line (`[INFO] message {fields}`) and answers
+            // `none`. The pieces go straight to the host print imports, the
+            // same way `io.println` renders its argument; a fields dict prints
+            // bare, any other fields value is wrapped in braces.
+            if let HirExpr::Dot(base, method_name, _) = &**callee
+                && let HirExpr::Identifier(mod_name, _) = &**base
+                && mod_name == "log"
+                && !locals.contains_key(mod_name)
+                && matches!(
+                    method_name.as_str(),
+                    "trace" | "debug" | "info" | "warning" | "error"
+                )
+            {
+                if !(1..=2).contains(&args.len()) {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    func.instruction(&Instruction::I64Const(0));
+                    return Ok(WasmType::I64);
+                }
+                let Some(io) = async_helpers.host_io else {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: "`log` call in a module compiled without the I/O import; \
+                                 use --engine=vm"
+                            .into(),
+                        span: *span,
+                    });
+                };
+                let prefix = format!("[{}] ", method_name.to_uppercase());
+                func.instruction(&Instruction::I32Const(
+                    static_strings.get(&prefix).copied().unwrap_or_default(),
+                ));
+                func.instruction(&Instruction::Call(io.print_str_idx));
+                compile_print_arg(
+                    &args[0].value,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                    io,
+                )?;
+                if args.len() == 2 {
+                    func.instruction(&Instruction::I32Const(
+                        static_strings.get(" ").copied().unwrap_or_default(),
+                    ));
+                    func.instruction(&Instruction::Call(io.print_str_idx));
+                    let fields_is_dict = matches!(
+                        infer_expr_kind(&args[1].value, locals, functions, table_indices, anon_map),
+                        LocalKind::Dict(..)
+                    );
+                    if !fields_is_dict {
+                        func.instruction(&Instruction::I32Const(
+                            static_strings.get("{").copied().unwrap_or_default(),
+                        ));
+                        func.instruction(&Instruction::Call(io.print_str_idx));
+                    }
+                    compile_print_arg(
+                        &args[1].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                        io,
+                    )?;
+                    if !fields_is_dict {
+                        func.instruction(&Instruction::I32Const(
+                            static_strings.get("}").copied().unwrap_or_default(),
+                        ));
+                        func.instruction(&Instruction::Call(io.print_str_idx));
+                    }
+                }
+                func.instruction(&Instruction::Call(io.println_idx));
+                func.instruction(&Instruction::I64Const(0));
+                return Ok(WasmType::I64);
+            }
+
+            // Case 0.46d: `path.<fn>(...)` module calls.
+            if let HirExpr::Dot(base, method_name, _) = &**callee
+                && let HirExpr::Identifier(mod_name, _) = &**base
+                && mod_name == "path"
+                && !locals.contains_key(mod_name)
+            {
+                let known = matches!(
+                    method_name.as_str(),
+                    "join" | "normalize" | "is_absolute" | "basename" | "dirname" | "ext"
+                );
+                if !known {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: format!(
+                            "`path.{method_name}` is not implemented in the Wasm backend; \
+                             use --engine=vm"
+                        ),
+                        span: *span,
+                    });
+                }
+                let arity_ok = match method_name.as_str() {
+                    "join" => true,
+                    "basename" => matches!(args.len(), 1 | 2),
+                    _ => args.len() == 1,
+                };
+                if !arity_ok {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    func.instruction(&Instruction::I32Const(0));
+                    return Ok(WasmType::I32);
+                }
+                if method_name != "join" {
+                    for argument in args {
+                        if statically_not_string(&infer_expr_kind(
+                            &argument.value,
+                            locals,
+                            functions,
+                            table_indices,
+                            anon_map,
+                        )) {
+                            crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                        }
+                    }
+                    let arg_ty = compile_expr(
+                        &args[0].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, arg_ty, WasmType::I32);
+                    match method_name.as_str() {
+                        "is_absolute" => {
+                            let (idx, _, _) = functions["__aipo_path_is_absolute"];
+                            func.instruction(&Instruction::Call(idx));
+                        }
+                        "normalize" => {
+                            let (idx, _, _) = functions["__aipo_path_normalize"];
+                            func.instruction(&Instruction::Call(idx));
+                        }
+                        "dirname" => {
+                            let (idx, _, _) = functions["__aipo_path_dirname"];
+                            func.instruction(&Instruction::Call(idx));
+                        }
+                        "ext" => {
+                            let (idx, _, _) = functions["__aipo_path_ext"];
+                            func.instruction(&Instruction::Call(idx));
+                        }
+                        _ => {
+                            // `basename`: the optional suffix defaults to "".
+                            if args.len() == 2 {
+                                let ext_ty = compile_expr(
+                                    &args[1].value,
+                                    func,
+                                    locals,
+                                    functions,
+                                    control_stack,
+                                    structs,
+                                    static_strings,
+                                    table_indices,
+                                    anon_map,
+                                    indirect_sigs,
+                                    alloc_func_idx,
+                                    async_helpers,
+                                    struct_depth,
+                                    call_depth,
+                                )?;
+                                coerce_type(func, ext_ty, WasmType::I32);
+                            } else {
+                                func.instruction(&Instruction::I32Const(
+                                    static_strings.get("").copied().unwrap_or_default(),
+                                ));
+                            }
+                            let (idx, _, _) = functions["__aipo_path_basename"];
+                            func.instruction(&Instruction::Call(idx));
+                        }
+                    }
+                    return Ok(WasmType::I32);
+                }
+                // `join`: flatten string and list-of-string arguments into one
+                // parts list for the helper.
+                for argument in args {
+                    if statically_not_string_or_list(&infer_expr_kind(
+                        &argument.value,
+                        locals,
+                        functions,
+                        table_indices,
+                        anon_map,
+                    )) {
+                        crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    }
+                }
+                let depth = call_depth.min(7);
+                let parts_temp = locals[&format!("__i32_temp_{depth}")].0;
+                let elem_temp = locals[&format!("__i32_temp_{}", (depth + 1).min(7))].0;
+                let idx_temp = locals[&format!("__i64_temp_{}", (depth + 2).min(7))].0;
+                let (list_new_idx, _, _) = functions["__aipo_list_new"];
+                let (list_len_idx, _, _) = functions["__aipo_list_len"];
+                let (list_get_idx, _, _) = functions["__aipo_list_get"];
+                let (list_add_idx, _, _) = functions["__aipo_list_add"];
+                func.instruction(&Instruction::I32Const(0));
+                func.instruction(&Instruction::Call(list_new_idx));
+                func.instruction(&Instruction::LocalSet(parts_temp));
+                for argument in args {
+                    let is_list = matches!(
+                        infer_expr_kind(
+                            &argument.value,
+                            locals,
+                            functions,
+                            table_indices,
+                            anon_map,
+                        ),
+                        LocalKind::List(_)
+                    );
+                    let arg_ty = compile_expr(
+                        &argument.value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, arg_ty, WasmType::I32);
+                    if is_list {
+                        func.instruction(&Instruction::LocalSet(elem_temp));
+                        func.instruction(&Instruction::I64Const(0));
+                        func.instruction(&Instruction::LocalSet(idx_temp));
+                        func.instruction(&Instruction::Block(BlockType::Empty));
+                        func.instruction(&Instruction::Loop(BlockType::Empty));
+                        func.instruction(&Instruction::LocalGet(idx_temp));
+                        func.instruction(&Instruction::LocalGet(elem_temp));
+                        func.instruction(&Instruction::Call(list_len_idx));
+                        func.instruction(&Instruction::I64GeS);
+                        func.instruction(&Instruction::BrIf(1));
+                        func.instruction(&Instruction::LocalGet(parts_temp));
+                        func.instruction(&Instruction::LocalGet(elem_temp));
+                        func.instruction(&Instruction::LocalGet(idx_temp));
+                        func.instruction(&Instruction::I32WrapI64);
+                        func.instruction(&Instruction::Call(list_get_idx));
+                        func.instruction(&Instruction::Call(list_add_idx));
+                        func.instruction(&Instruction::Drop);
+                        func.instruction(&Instruction::LocalGet(idx_temp));
+                        func.instruction(&Instruction::I64Const(1));
+                        func.instruction(&Instruction::I64Add);
+                        func.instruction(&Instruction::LocalSet(idx_temp));
+                        func.instruction(&Instruction::Br(0));
+                        func.instruction(&Instruction::End);
+                        func.instruction(&Instruction::End);
+                    } else {
+                        func.instruction(&Instruction::LocalSet(elem_temp));
+                        func.instruction(&Instruction::LocalGet(parts_temp));
+                        func.instruction(&Instruction::LocalGet(elem_temp));
+                        func.instruction(&Instruction::I64ExtendI32U);
+                        func.instruction(&Instruction::Call(list_add_idx));
+                        func.instruction(&Instruction::Drop);
+                    }
+                }
+                func.instruction(&Instruction::LocalGet(parts_temp));
+                let (join_idx, _, _) = functions["__aipo_path_join"];
+                func.instruction(&Instruction::Call(join_idx));
+                return Ok(WasmType::I32);
+            }
+
+            // Case 0.46e: `binary.<fn>(...)` module calls.
+            if let HirExpr::Dot(base, method_name, _) = &**callee
+                && let HirExpr::Identifier(mod_name, _) = &**base
+                && mod_name == "binary"
+                && !locals.contains_key(mod_name)
+            {
+                let suffix = method_name
+                    .strip_prefix("read_")
+                    .or_else(|| method_name.strip_prefix("write_"));
+                let known = suffix.is_some_and(|s| {
+                    matches!(
+                        s,
+                        "i8" | "u8"
+                            | "i16_le"
+                            | "i16_be"
+                            | "u16_le"
+                            | "u16_be"
+                            | "i32_le"
+                            | "i32_be"
+                            | "u32_le"
+                            | "u32_be"
+                            | "i64_le"
+                            | "i64_be"
+                            | "u64_le"
+                            | "u64_be"
+                            | "f32_le"
+                            | "f32_be"
+                            | "f64_le"
+                            | "f64_be"
+                            | "varint"
+                    )
+                }) || method_name == "slice";
+                if !known {
+                    return Err(WasmCompileError::UnsupportedExpr {
+                        message: format!(
+                            "`binary.{method_name}` is not implemented in the Wasm backend; \
+                             use --engine=vm"
+                        ),
+                        span: *span,
+                    });
+                }
+                let is_write = method_name.starts_with("write_");
+                let arity_ok = if method_name == "slice" || is_write {
+                    args.len() == 3
+                } else {
+                    args.len() == 2
+                };
+                if !arity_ok {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    func.instruction(&Instruction::I64Const(0));
+                    return Ok(WasmType::I64);
+                }
+                if statically_not_bytes(&infer_expr_kind(
+                    &args[0].value,
+                    locals,
+                    functions,
+                    table_indices,
+                    anon_map,
+                )) || statically_not_int(&infer_expr_kind(
+                    &args[1].value,
+                    locals,
+                    functions,
+                    table_indices,
+                    anon_map,
+                )) {
+                    crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                }
+                let is_float_op = matches!(suffix, Some("f32_le" | "f32_be" | "f64_le" | "f64_be"));
+                if is_write && suffix != Some("varint") {
+                    let value_kind =
+                        infer_expr_kind(&args[2].value, locals, functions, table_indices, anon_map);
+                    let rejects = if is_float_op {
+                        statically_not_numeric(&value_kind)
+                    } else {
+                        statically_not_int(&value_kind)
+                    };
+                    if rejects {
+                        crate::runtime::emit_trap(func, crate::runtime::PANIC_TYPE_MISMATCH);
+                    }
+                }
+                let buf_ty = compile_expr(
+                    &args[0].value,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, buf_ty, WasmType::I32);
+                let off_ty = compile_expr(
+                    &args[1].value,
+                    func,
+                    locals,
+                    functions,
+                    control_stack,
+                    structs,
+                    static_strings,
+                    table_indices,
+                    anon_map,
+                    indirect_sigs,
+                    alloc_func_idx,
+                    async_helpers,
+                    struct_depth,
+                    call_depth,
+                )?;
+                coerce_type(func, off_ty, WasmType::I64);
+                if method_name == "slice" {
+                    let end_ty = compile_expr(
+                        &args[2].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(func, end_ty, WasmType::I64);
+                    let (idx, _, _) = functions["__aipo_binary_slice"];
+                    func.instruction(&Instruction::Call(idx));
+                    return Ok(WasmType::I32);
+                }
+                if is_write {
+                    let val_ty = compile_expr(
+                        &args[2].value,
+                        func,
+                        locals,
+                        functions,
+                        control_stack,
+                        structs,
+                        static_strings,
+                        table_indices,
+                        anon_map,
+                        indirect_sigs,
+                        alloc_func_idx,
+                        async_helpers,
+                        struct_depth,
+                        call_depth,
+                    )?;
+                    coerce_type(
+                        func,
+                        val_ty,
+                        if is_float_op {
+                            WasmType::F64
+                        } else {
+                            WasmType::I64
+                        },
+                    );
+                }
+                let helper = format!("__aipo_binary_{method_name}");
+                let (idx, _, _) = functions[&helper];
+                func.instruction(&Instruction::Call(idx));
+                return Ok(if !is_write && is_float_op {
+                    WasmType::F64
+                } else if !is_write && method_name == "read_varint" {
+                    WasmType::I32
+                } else {
+                    WasmType::I64
+                });
             }
 
             // Case 0.47: `math.<fn>(...)` module calls.

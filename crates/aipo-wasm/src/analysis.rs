@@ -608,6 +608,12 @@ pub(super) fn infer_expr_kind(
                         }
                     }
                 };
+                // A `binary.<fn>` call is a module call, not a receiver method:
+                // its result kind comes from the binary arm below, never from a
+                // same-named method on some user type (`slice` would otherwise
+                // be read as the String slice helper).
+                let is_binary_module = matches!(&**receiver, HirExpr::Identifier(name, _)
+                    if name == "binary" && !locals.contains_key(name));
                 if let Some(type_name) = receiver_type.as_deref()
                     && let Some(kind) = functions
                         .return_kinds
@@ -621,7 +627,8 @@ pub(super) fn infer_expr_kind(
                 // implementation in the module, and its result kind is what makes
                 // `fn show(x: D) { return x.describe() }` return text rather than a
                 // number.
-                if receiver_type.is_none()
+                if !is_binary_module
+                    && receiver_type.is_none()
                     && let Some(kind) = functions
                         .return_kinds
                         .iter()
@@ -678,19 +685,21 @@ pub(super) fn infer_expr_kind(
                     return LocalKind::Bool;
                 }
                 // String-valued helpers answer a pool pointer, which prints as text.
-                if matches!(
-                    method_name.as_str(),
-                    "trim"
-                        | "upper"
-                        | "lower"
-                        | "reverse"
-                        | "capitalize"
-                        | "slice"
-                        | "replace"
-                        | "join"
-                        | "format"
-                        | "to_string"
-                ) {
+                if !is_binary_module
+                    && matches!(
+                        method_name.as_str(),
+                        "trim"
+                            | "upper"
+                            | "lower"
+                            | "reverse"
+                            | "capitalize"
+                            | "slice"
+                            | "replace"
+                            | "join"
+                            | "format"
+                            | "to_string"
+                    )
+                {
                     return LocalKind::String;
                 }
                 if matches!(method_name.as_str(), "len" | "byte_len") {
@@ -771,6 +780,51 @@ pub(super) fn infer_expr_kind(
                         // the text those bytes spell.
                         "base64_decode" | "base64url_decode" | "hex_decode" => LocalKind::Bytes,
                         "utf8_decode" => LocalKind::String,
+                        _ => LocalKind::Unknown,
+                    };
+                }
+                // Every `log` level answers `none` after writing its line.
+                if let HirExpr::Identifier(rec_name, _) = &**receiver
+                    && rec_name == "log"
+                    && !locals.contains_key(rec_name)
+                    && functions.builtin_is_unshadowed(rec_name)
+                    && matches!(
+                        method_name.as_str(),
+                        "trace" | "debug" | "info" | "warning" | "error"
+                    )
+                {
+                    return LocalKind::None;
+                }
+                // `path` helpers answer text, except `is_absolute`, which answers
+                // a Bool.
+                if let HirExpr::Identifier(rec_name, _) = &**receiver
+                    && rec_name == "path"
+                    && !locals.contains_key(rec_name)
+                    && functions.builtin_is_unshadowed(rec_name)
+                {
+                    return match method_name.as_str() {
+                        "is_absolute" => LocalKind::Bool,
+                        "join" | "normalize" | "basename" | "dirname" | "ext" => LocalKind::String,
+                        _ => LocalKind::Unknown,
+                    };
+                }
+                // `binary` reads answer numbers (floats for the f32/f64 forms),
+                // writes answer `none`, and the slice/varint forms answer a
+                // `Bytes` / `[value, count]` pair.
+                if let HirExpr::Identifier(rec_name, _) = &**receiver
+                    && rec_name == "binary"
+                    && !locals.contains_key(rec_name)
+                    && functions.builtin_is_unshadowed(rec_name)
+                {
+                    return match method_name.as_str() {
+                        "read_f32_le" | "read_f32_be" | "read_f64_le" | "read_f64_be" => {
+                            LocalKind::Float
+                        }
+                        "read_varint" => LocalKind::List(Box::new(LocalKind::Int)),
+                        "slice" => LocalKind::Bytes,
+                        "write_varint" => LocalKind::Int,
+                        name if name.starts_with("read_") => LocalKind::Int,
+                        name if name.starts_with("write_") => LocalKind::None,
                         _ => LocalKind::Unknown,
                     };
                 }
@@ -1070,6 +1124,30 @@ pub(super) fn infer_expr_type(
                 // Every `encoding` helper answers a handle: a `String` or a `Bytes`,
                 // both of which are `i32` pointers.
                 return Ok(WasmType::I32);
+            }
+            if let HirExpr::Dot(receiver, method_name, _) = &**callee
+                && let HirExpr::Identifier(module, _) = &**receiver
+                && !locals.contains_key(module)
+                && module == "binary"
+            {
+                return Ok(match method_name.as_str() {
+                    "read_f32_le" | "read_f32_be" | "read_f64_le" | "read_f64_be" => WasmType::F64,
+                    "slice" | "read_varint" => WasmType::I32,
+                    _ => WasmType::I64,
+                });
+            }
+            if let HirExpr::Dot(receiver, _, _) = &**callee
+                && let HirExpr::Identifier(module, _) = &**receiver
+                && !locals.contains_key(module)
+                && (module == "path" || module == "log")
+            {
+                // `path` answers a Bool (`i32`) or a String handle (`i32`);
+                // `log` answers `none`, carried as the zero `i64`.
+                return Ok(if module == "log" {
+                    WasmType::I64
+                } else {
+                    WasmType::I32
+                });
             }
             if let HirExpr::Dot(receiver, method_name, _) = &**callee
                 && let HirExpr::Identifier(module, _) = &**receiver
@@ -1822,8 +1900,13 @@ fn is_io_expr(expr: &HirExpr) -> bool {
     match &**callee {
         HirExpr::Identifier(name, _) => name == "print" || name == "println",
         HirExpr::Dot(base, member, _) => {
-            matches!(&**base, HirExpr::Identifier(name, _) if name == "io")
-                && (member == "print" || member == "println")
+            (matches!(&**base, HirExpr::Identifier(name, _) if name == "io")
+                && (member == "print" || member == "println"))
+                || (matches!(&**base, HirExpr::Identifier(name, _) if name == "log")
+                    && matches!(
+                        member.as_str(),
+                        "trace" | "debug" | "info" | "warning" | "error"
+                    ))
         }
         _ => false,
     }

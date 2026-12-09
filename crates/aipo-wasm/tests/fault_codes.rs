@@ -552,3 +552,81 @@ io.println("after")
         "the closure must not continue after the failure"
     );
 }
+
+#[test]
+fn log_levels_write_the_canon_line() {
+    let source = r#"
+log.trace("t")
+log.debug("d", {"k": 1})
+log.info("hi")
+log.warning("careful", 42)
+log.error("bad", "ctx")
+let r = log.info("again")
+io.println(r)
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "[TRACE] t\n[DEBUG] d #{k: 1}\n[INFO] hi\n[WARNING] careful {42}\n[ERROR] bad {ctx}\n[INFO] again\nnone\n"
+    );
+}
+
+#[test]
+fn path_helpers_match_canon_normalization() {
+    let source = r#"
+io.println(path.is_absolute("/a/b"))
+io.println(path.is_absolute("C:x"))
+io.println(path.normalize("a//b/./c/../d"))
+io.println(path.normalize("/../a"))
+io.println(path.normalize("../.."))
+io.println(path.normalize("C:\\a\\b"))
+io.println(path.join("a", "b", "c"))
+io.println(path.join(["x", "y"], "z"))
+io.println(path.basename("/a/b/c.txt", ".txt"))
+io.println(path.dirname("/a/b/c"))
+io.println(path.dirname("file"))
+io.println(path.ext("/a/b/c.tar.gz"))
+io.println(path.ext("/a/.hidden"))
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "true\nfalse\na/b/d\n/a\n../..\nC:/a/b\na/b/c\nx/y/z\nc\n/a/b\n.\n.gz\n\n"
+    );
+}
+
+#[test]
+fn binary_module_reads_writes_and_varints_match_canon() {
+    let source = r#"
+let b = Bytes(8)
+binary.write_i16_le(b, 0, 513)
+binary.write_u32_be(b, 2, 66051)
+io.println(binary.read_i16_le(b, 0))
+io.println(binary.read_u32_be(b, 2))
+io.println(binary.read_i8(b, -1))
+binary.write_f64_le(b, 0, 1.5)
+io.println(binary.read_f64_le(b, 0))
+let n = binary.write_varint(b, 0, 300)
+io.println(n)
+io.println(binary.read_varint(b, 0))
+io.println(binary.slice(b, -3, 99))
+"#;
+    assert_eq!(
+        run(source).expect("program runs"),
+        "513\n66051\n0\n1.5\n2\n[300, 2]\n<bytes>\n"
+    );
+
+    // Out-of-range values and incomplete varints are recoverable failures,
+    // and an out-of-bounds read faults with the VM index code.
+    let error =
+        run("let b = Bytes(2)\nio.println(binary.write_u8(b, 0, 300))").expect_err("must fail");
+    assert!(
+        error.contains("value 300 out of range for u8 (0..=255)"),
+        "{error}"
+    );
+
+    let error =
+        run("let b = Bytes(2)\nio.println(binary.read_u32_le(b, 0))").expect_err("must fault");
+    assert!(error.contains("AIPO_RT_INDEX_OUT_OF_RANGE"), "{error}");
+
+    let source = "let b = Bytes(10)\nio.println(binary.write_varint(b, 0, -1) or_else 0)";
+    assert_eq!(run(source).expect("or_else recovers"), "0\n");
+}
