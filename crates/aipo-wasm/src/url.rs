@@ -99,6 +99,7 @@ fn fail_static(func: &mut Function, status: u32, message: u32, ptr: i32) {
 
 /// Emits a forward scan: `found` = first index in `[from, end)` of `ptr`
 /// holding `byte_value`, or -1. Uses locals `i`, `b` as scratch.
+#[allow(clippy::too_many_arguments)]
 fn find_first(
     func: &mut Function,
     ptr: u32,
@@ -141,6 +142,7 @@ fn find_first(
 
 /// Emits a backward scan: `found` = last index in `[from, end)` of `ptr`
 /// holding `byte_value`, or -1.
+#[allow(clippy::too_many_arguments)]
 fn find_last(
     func: &mut Function,
     ptr: u32,
@@ -884,7 +886,7 @@ pub(super) fn build_url_parse_function(
     set(&mut func, ASTART);
     get(&mut func, WLEN);
     set(&mut func, AUTHEND);
-    for sep in [b'/', b'?', b'#'] {
+    for sep in *b"/?#" {
         find_first(&mut func, W, ASTART, WLEN, i32::from(sep), FOUND, I, B);
         get(&mut func, FOUND);
         i32c(&mut func, 0);
